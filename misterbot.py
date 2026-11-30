@@ -1086,7 +1086,7 @@ class IRCBot(irc.client.SimpleIRCClient):
                     message = 'No URIs are invoked.'
 
                     if ".reports" in requested_command:
-                        message = "Available reports: Jobs Report, CPI, PPI, PMI (Manufacturing), PMI (Services), PCE, Unemployment Claims, Housing."
+                        message = "Available reports: Jobs Report, CPI, PPI, PMI (Manufacturing), PMI (Services), PCE, Unemployment Claims, Housing, GDP, Durable Goods Orders."
             else:
                 message = f'{requested_command} does not exist. Make sure it is prefixed with a dot (.).'
         else:
