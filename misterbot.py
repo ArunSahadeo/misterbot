@@ -1753,6 +1753,14 @@ class IRCBot(irc.client.SimpleIRCClient):
             {
                 'name': 'Housing',
                 'url': 'https://www.census.gov/construction/nrc/current/index.html'
+            },
+            {
+                'name': 'GDP',
+                'url': 'https://www.bea.gov/data/gdp/gross-domestic-product'
+            },
+            {
+                'name': 'Durable Goods Orders',
+                'url': 'https://www.census.gov/manufacturing/m3/adv/current/index.html'
             }
         ]
 
@@ -1876,6 +1884,47 @@ class IRCBot(irc.client.SimpleIRCClient):
                     except Exception as e:
                         message = f"{name}: Unable to extract data. Please try again later."
                         logger.debug(f"The exception from {name}: {str(e)}")
+            elif 'Durable Goods Orders' in name:
+                headers = {
+                    "User-Agent": f"IRCInvestmentBot/1.0 ({self.owner_email})",
+                    "Accept": "application/html, */*"
+                }
+
+                response = requests.get(url, headers=headers, timeout=10)
+
+                if response.status_code == 200:
+                    content = response.text
+
+                    try:
+                        soup = BeautifulSoup(content, "html.parser")
+                        summary = soup.select_one('div[class="richtext"]').text
+                        summary = re.sub("\n", "", summary)
+                        summary = summary.strip()
+                        summary = re.split(r'(?<!U\.S)\.\s+', summary)[0] + "."
+                        message = f"{name}: {summary}"
+                    except Exception:
+                        message = f"{name}: Unable to extract data. Please try again later."
+            elif 'GDP' in name:
+                headers = {
+                    "User-Agent": f"IRCInvestmentBot/1.0 ({self.owner_email})",
+                    "Accept": "application/html, */*"
+                }
+
+                response = requests.get(url, headers=headers, timeout=10)
+
+                if response.status_code == 200:
+                    content = response.text
+
+                    try:
+                        soup = BeautifulSoup(content, "html.parser")
+                        summary = soup.select_one('.card-news-release p').text
+                        summary = re.split(r'(?<!U\.S)\.\s+', summary)[0]
+                        summary += "."
+                        summary = re.sub("\n", "", summary)
+                        summary = summary.strip()
+                        message = f"{name}: {summary}"
+                    except Exception:
+                        message = f"{name}: Unable to extract data. Please try again later."
 
             connection.privmsg(channel, message)
 
