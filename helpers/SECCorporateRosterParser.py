@@ -6,6 +6,8 @@ from bs4.element import Comment
 import os
 
 class SECCorporateRosterParser:
+    logger = None
+
     def __init__(self, ticker, user_agent_email, capedge_session_token):
         """
         Initializes the pipeline for a specific company ticker.
@@ -149,6 +151,7 @@ class SECCorporateRosterParser:
                     continue
 
                 mapped_title = self.normalize_title(raw_title)
+
                 if not mapped_title:
                     continue
 
@@ -245,6 +248,11 @@ class SECCorporateRosterParser:
 
         for pattern, mapped_title in self.TITLE_MAP.items():
             if re.search(pattern, raw_title, re.IGNORECASE):
+                secondary_pattern = re.compile(r'^CEO\s+(?!and\b)[^/]+$')
+
+                if secondary_pattern.match(raw_title) and raw_title.startswith("CEO "):
+                    mapped_title = raw_title.split(" ", 1)[0] + " (" + raw_title.split(" ", 1)[1] + ")"
+
                 return mapped_title
 
         return None
@@ -285,7 +293,7 @@ class SECCorporateRosterParser:
 
                 if name and mapped_title:
                     name = name.replace('\xa0', ' ')
-                    if mapped_title in ["CEO", "CFO", "President / COO"]:
+                    if mapped_title in ["CEO", "CFO", "President / COO"] or mapped_title.startswith("CEO"):
                         response["executives"][name] = mapped_title
 
         if len(response["executives"]) > 0:
@@ -424,7 +432,7 @@ class SECCorporateRosterParser:
             if "director" in title_lower or mapped in ["Board Chair", "Lead Independent Director"]:
                 directors[name] = mapped if mapped in ["Board Chair", "Lead Independent Director"] else "Director"
 
-            if mapped in ["CEO", "CFO", "President / COO"]:
+            if mapped and (mapped in ["CEO", "CFO", "President / COO"] or mapped.startswith("CEO (")):
                 executives[name] = mapped
 
         match = re.search(

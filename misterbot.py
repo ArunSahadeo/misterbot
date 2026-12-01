@@ -163,6 +163,7 @@ class IRCBot(irc.client.SimpleIRCClient):
         # Flag to track SASL success
 
         self.preload_sec_ticker_map()
+        SECCorporateRosterParser.logger = logger
 
     def preload_sec_ticker_map(self):
         global TICKER_TO_CIK_CACHE
