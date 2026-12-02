@@ -583,6 +583,7 @@ class IRCBot(irc.client.SimpleIRCClient):
                 if "reddit.com" in actual_url:
                     actual_url = actual_url.replace("https://www.reddit.com", "https://redlib.catsarch.com")
                     response = page.goto(actual_url, wait_until="networkidle", timeout=10000)
+                    actual_url = page.url
                     post_type = "post"
 
                     if "/comment/" in actual_url:
@@ -601,12 +602,20 @@ class IRCBot(irc.client.SimpleIRCClient):
                         else:
                             message = post_title.evaluate("el => el.innerText.trim()")
 
-                        message = "[ " + message + " ]"
+                        message = message.strip()
+
+                        if len(message.encode('utf-8')) >= 495:
+                            message = "[ " + message[:443] + '...' + " ]"
+                        else:
+                            message = "[ " + message + " ]"
                     else:
                         page.wait_for_selector(".comment_body.highlighted", timeout=15000)
                         logger.debug("✅ Found Reddit comment")
                         comment = page.query_selector(".comment_body.highlighted")
                         message = comment.inner_text().strip()
+
+                        if len(message.encode('utf-8')) >= 495:
+                            message = message[:447] + '...'
 
                 if "https://oui.doleta.gov/unemploy/claims.asp" in url and self.current_command == ".reports":
                     try:
