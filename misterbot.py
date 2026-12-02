@@ -580,6 +580,34 @@ class IRCBot(irc.client.SimpleIRCClient):
                     except TimeoutError:
                         logger.debug("Timeout waiting for Instagram content.")
 
+                if "reddit.com" in actual_url:
+                    actual_url = actual_url.replace("https://www.reddit.com", "https://redlib.catsarch.com")
+                    response = page.goto(actual_url, wait_until="networkidle", timeout=10000)
+                    post_type = "post"
+
+                    if "/comment/" in actual_url:
+                        post_type = "comment"
+
+                    if post_type == "post":
+                        page.wait_for_selector(".post.highlighted .post_title", timeout=15000)
+                        logger.debug("✅ Found Reddit post title")
+                        post_title = page.query_selector(".post.highlighted .post_title")
+                        flair = page.query_selector(".post.highlighted .post_title > .post_flair")
+
+                        if flair:
+                            message = post_title.evaluate(
+                                "el => el.querySelector('.post_flair').nextSibling.textContent.trim()"
+                            )
+                        else:
+                            message = post_title.evaluate("el => el.innerText.trim()")
+
+                        message = "[ " + message + " ]"
+                    else:
+                        page.wait_for_selector(".comment_body.highlighted", timeout=15000)
+                        logger.debug("✅ Found Reddit comment")
+                        comment = page.query_selector(".comment_body.highlighted")
+                        message = comment.inner_text().strip()
+
                 if "https://oui.doleta.gov/unemploy/claims.asp" in url and self.current_command == ".reports":
                     try:
                         page.wait_for_selector('select[name="strtdate"]', timeout=15000)
