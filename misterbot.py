@@ -165,6 +165,9 @@ class IRCBot(irc.client.SimpleIRCClient):
         self.preload_sec_ticker_map()
         SECCorporateRosterParser.logger = logger
 
+    def to_snake_case(self, text):
+        return re.sub(r'[^a-z0-9]+', '_', text.lower()).strip('_')
+
     def preload_sec_ticker_map(self):
         global TICKER_TO_CIK_CACHE
 
@@ -615,6 +618,19 @@ class IRCBot(irc.client.SimpleIRCClient):
                         logger.debug("Timeout waiting for UI report.")
                         message = "Unable to fetch data due to error."
 
+                if "https://adpemploymentreport.com" in url and self.current_command == ".reports":
+                    try:
+                        page.wait_for_selector('h2.title', timeout=15000)
+                        logger.debug("✅ Found ADP summary title")
+                        title = page.query_selector('h2.title')
+                        message = title.inner_text().strip()
+
+                        if message[-1] != ".":
+                            message += "."
+                    except TimeoutError:
+                        logger.debug("Timeout waiting for ADP report.")
+                        message = "Unable to fetch ADP report due to error."
+
                 if len(message) < 1:
                     message = f"[ {page_title} ]"
 
@@ -623,11 +639,14 @@ class IRCBot(irc.client.SimpleIRCClient):
                 except:
                     pass
 
-                content = page.content()
+                try:
+                    content = page.content()
 
-                with open('./html.txt', 'w') as html_file:
-                    print(content, file=html_file)
-                    html_file.close()
+                    with open('./html.txt', 'w') as html_file:
+                        print(content, file=html_file)
+                        html_file.close()
+                except:
+                    pass
 
                 browser.close()
                 queue.put(message)
@@ -1746,6 +1765,10 @@ class IRCBot(irc.client.SimpleIRCClient):
                 'url': 'https://www.bls.gov/feed/empsit.rss'
             },
             {
+                'name': 'ADP National Employment Report',
+                'url': 'https://adpemploymentreport.com'
+            },
+            {
                 'name': 'CPI',
                 'url': 'https://www.bls.gov/feed/bls_latest.rss'
             },
@@ -1818,6 +1841,20 @@ class IRCBot(irc.client.SimpleIRCClient):
                         message = f"{name}: {title.text}"
                     except Exception:
                         message = f"{name}: Unable to extract data. Please try again later."
+            elif name in ['ADP National Employment Report']:
+                queue = Queue()
+                process = Process(target=self.run_playwright, args=(url, queue))
+                process.start()
+                process.join(60)  # Wait up to 60 seconds for the process to complete
+
+                if process.is_alive():
+                    process.terminate()
+                    logger.debug(f"Timeout processing URL {url} from command {self.current_command}")
+                    message = f"{name}: Timeout processing {url}"
+                else:
+                    message = queue.get()
+                    message = message.replace("\n", "")
+                    message = f"{name}: {message}"
             elif name in ['CPI']:
                 headers = {
                     "User-Agent": f"IRCInvestmentBot/1.0 ({self.owner_email})",
