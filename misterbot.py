@@ -1087,7 +1087,25 @@ class IRCBot(irc.client.SimpleIRCClient):
                     message = 'No URIs are invoked.'
 
                     if ".reports" in requested_command:
-                        message = "Available reports: Jobs Report, CPI, PPI, PMI (Manufacturing), PMI (Services), PCE, Unemployment Claims, Housing, GDP, Durable Goods Orders."
+                        tree = ast.parse(source_code)
+
+                        for node in ast.walk(tree):
+                            if isinstance(node, ast.Assign) and isinstance(node.value, (ast.Dict, ast.List)):
+                                try:
+                                    reports = ast.literal_eval(node.value)
+
+                                    if len(reports) < 1:
+                                        continue
+
+                                    names = [d["name"] for d in reports if isinstance(d, dict) and d.get("name")]
+
+                                    if len(names) < 1:
+                                        continue
+
+                                    message = "Available reports: " + ", ".join(names) + "."
+
+                                except ValueError:
+                                    continue
             else:
                 message = f'{requested_command} does not exist. Make sure it is prefixed with a dot (.).'
         else:
