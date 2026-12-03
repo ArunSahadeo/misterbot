@@ -1582,6 +1582,7 @@ class IRCBot(irc.client.SimpleIRCClient):
                 logger.debug(f"The error handling all news fetch: {str(e)}")
 
         logger.debug(f"The news item count: {len(news_items)}")
+        logger.debug(f"The news ticker: {ticker}")
 
         if len(news_items) == 0 and ticker != '.news':
             try:
@@ -1591,17 +1592,22 @@ class IRCBot(irc.client.SimpleIRCClient):
 
                 url = f"https://finviz.com/quote.ashx?t={ticker}"
                 response = requests.get(url, headers=headers)
+                logger.debug(f"The status code from {url}: {response.status_code}")
 
                 if response.status_code == 404:
+                    logger.debug(f"Checking for {ticker} news on YF...")
                     url = ""
                     stock = yf.Ticker(ticker)
                     data = stock.info
+                    logger.debug(f"The YF data for news ticker {ticker}: {str(data)}")
 
                     if len(data) < 2:
                         connection.privmsg(channel, f"Securities / commodities ticker does not exist on either Finviz or Yahoo Finance.")
                         return
 
+                    logger.debug(f"Preparing to lookup news on YF for {ticker}")
                     news = stock.get_news(count=10, tab="all")
+                    logger.debug(f"The length of news items from YF: {len(news)}")
 
                     if len(news) < 1:
                         connection.privmsg(channel, f"We could not find any news items for symbol {ticker} on Yahoo Finance.")
@@ -1622,6 +1628,7 @@ class IRCBot(irc.client.SimpleIRCClient):
                         news_items.append(news_item_dict)
 
                 if response.status_code == 200:
+                    logger.debug(f"Checking for {ticker} news on Finviz, which returned 200.")
                     content = response.text
                     soup = BeautifulSoup(content, "html.parser")
                     for index, news_item in zip(range(5), soup.select('#news-table > tr')):
@@ -1635,8 +1642,17 @@ class IRCBot(irc.client.SimpleIRCClient):
 
                         news_items.append(news_item_dict)
                 elif response.status_code != 200 and len(news_items) < 1:
+                    logger.debug(f"Finviz returned {response.status_code} for {ticker}.")
+                    connection.privmsg(channel, f"We could not find any news items for symbol {ticker} on Yahoo Finance.")
                     return [f"Error: {response.status_code} from Finviz"]
             except Exception as e:
+                if "YAHOO! FINANCE IS CURRENTLY DOWN" in str(e):
+                    logger.debug(f"Unable to return news from Yahoo Finance as currently down, and cannot find news for {ticker} on Finviz either.")
+                    connection.privmsg(channel, f"Unable to return news from Yahoo Finance as currently down, and cannot find news for {ticker} on Finviz either.")
+                else:
+                    logger.debug(f"Finviz news request for {ticker} returned: {str(e)}.")
+                    connection.privmsg(channel, f"Unable to find news for {ticker} due to critical error.")
+
                 return [f"Exception fetching news: {str(e)}"]
 
         if len(news_items) < 1:
