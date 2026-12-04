@@ -695,6 +695,7 @@ class IRCBot(irc.client.SimpleIRCClient):
         """Handle URL processing in a separate process using Playwright."""
         domain = urlparse(url)
         domain = domain.netloc.replace('www.', '')
+        logger.debug(f"The domain: {domain}")
 
         if ("twitter.com" in url or re.search("http(?:[s])?://x.com", url) or re.search("^x.com", url) or "xcancel.com" in url) and ("/status/" in url):
             url = re.sub(r"(?:x|twitter|xcancel)\.com", "fixupx.com", url)
@@ -728,22 +729,27 @@ class IRCBot(irc.client.SimpleIRCClient):
                                 message = message[:447] + '...'
                                 logger.debug(f"The byte count of the string: {len(message.encode('utf-8'))}")
                         else:
-                            description = "Check the Bluesky post for any attached media."
+                            description = "Check the X post for any attached media."
                             message = f"[ {title}: {description} ]"
             except Exception as e:
-                logger.debug(f"Exception fetching Reuters link: {str(e)}")
+                logger.debug(f"Exception fetching X link: {str(e)}")
                 return
 
-        if domain in ["reuters.com", "sec.gov"]:
+        if domain in ["sec.gov"]:
+            headers = {
+                'User-Agent': f'IRCInvestmentBot/1.0 ({self.owner_email})'
+            }
+
             try:
-                response = requests.get(url)
+                response = requests.get(url, headers=headers)
+
                 if response.status_code == 200:
                     content = response.text
                     soup = BeautifulSoup(content, "html.parser")
                     title = soup.find("title").text
                     message = f"[ {title} ]"
             except Exception as e:
-                logger.debug(f"Exception fetching Reuters link: {str(e)}")
+                logger.debug(f"Exception fetching SEC link: {str(e)}")
                 return
 
         if 'linkedin.com/posts/' in url:
@@ -764,10 +770,11 @@ class IRCBot(irc.client.SimpleIRCClient):
                     if len(message.encode('utf-8')) >= 495:
                         message = message[:447] + '...'
             except Exception as e:
-                logger.debug(f"Exception fetching Reuters link: {str(e)}")
+                logger.debug(f"Exception fetching LinkedIn post: {str(e)}")
                 return
 
         if len(message) > 0:
+            logger.debug(f"Queried {url} directly, so not using Playwright.")
             connection.privmsg(channel, f"{message}")
             return
 
