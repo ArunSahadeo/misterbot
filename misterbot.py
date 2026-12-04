@@ -2099,51 +2099,107 @@ class IRCBot(irc.client.SimpleIRCClient):
         message = f"All reports processed. {message_suffix}"
         connection.privmsg(channel, message)
 
+    def _stmt_val(self, df, row, col=0):
+        """One cell from a yfinance statement DataFrame, or None.
+
+        yfinance 1.8 returns CamelCase labels with no spaces
+        (TotalRevenue, CashAndCashEquivalents), older versions / docs
+        use spaced labels ("Total Revenue"). Match on the label with
+        spaces/punctuation stripped, so both forms work.
+        """
+        try:
+            if df is None or df.shape[1] <= col:
+                return None
+            want = re.sub(r"[^a-z0-9]", "", row.lower())
+            for idx in df.index:
+                if re.sub(r"[^a-z0-9]", "", str(idx).lower()) == want:
+                    v = df.loc[idx].iloc[col]
+                    if v is None:
+                        return None
+                    v = float(v)
+                    return v if v == v else None  # NaN check
+            return None
+        except Exception:
+            return None
+
+    def _stmt_pct(self, new, old):
+        if new is None or old is None or old == 0:
+            return None
+        return (new - old) / abs(old) * 100.0
+
+    def _pct_str(self, pct):
+        return f"{pct:+.1f}%" if pct is not None else "n/a"
+
     def fetch_three_statements(self, connection, sender, message, channel):
-        """Handle .stmts command."""
+        """Handle .stmts command — one IRC line per statement, annual, YoY."""
 
-        ticker = re.sub(r"^\.stmts", "", message)
-        ticker = re.sub(" ", "", ticker)
+        ticker = re.sub(r"^\.stmts", "", message).strip().upper()
+        ticker = re.sub(r"^\$", "", ticker)
 
-        if re.match("^\$", ticker):
-            ticker = re.sub(r"^\$", "", ticker)
-
-        if ticker == "":
-            connection.privmsg(channel, f"Please enter a valid ticker, e.g. $MSFT, MSFT, $msft, msft")
+        if not ticker:
+            connection.privmsg(channel, "Please enter a valid ticker, e.g. .stmts MSFT")
             return
 
-        stock = yf.Ticker(ticker)
-        data = stock.info
-
-        if len(data) < 2:
-            connection.privmsg(channel, f"Ticker does not exist.")
+        try:
+            stock = yf.Ticker(ticker)
+            # Annual for all three, so the periods line up and YoY is meaningful.
+            income = stock.get_income_stmt(freq="yearly")
+            balance = stock.get_balance_sheet(freq="yearly")
+            cashflow = stock.get_cashflow(freq="yearly")
+        except Exception as e:
+            logger.error(f".stmts failed for {ticker}: {e}")
+            connection.privmsg(channel, f"{ticker}: could not fetch statements.")
             return
 
-        balance_sheet = stock.get_balance_sheet(freq="yearly")
-        income_statement = stock.get_income_stmt(freq="quarterly")
+        if income is None or income.shape[1] == 0:
+            connection.privmsg(channel, f"Ticker does not exist, or no statements for {ticker}.")
+            return
 
-        if type(balance_sheet).__name__ == "DataFrame":
-            selected = balance_sheet.loc[ [ row for row in [ "Cash And Cash Equivalents", "Total Assets", "Current Assets", "Current Liabilities", "Total Debt", "Total Liabilities Net Minority Interest", "Stockholders Equity", ] if row in balance_sheet.index ] ]
-            message = f"[ {ticker} | {selected.columns[0].strftime('%Y-%m-%d')}] " + ( " ".join(f"{k}: {v:,.0f};" for k, v in selected.iloc[:, 0].dropna().items()) or "No matching line items from the YTD balance sheet." )
-            connection.privmsg(channel, message)
+        latest = income.columns[0]
+        year = latest.strftime("%Y")
+        f = self.format_number
 
-        if type(income_statement).__name__ == "DataFrame":
-            selected = income_statement.loc[ [ row for row in [ "Total Revenue", "Gross Profit", "Operating Expense", "Operating Income", "Net Income", ] if row in income_statement.index ] ].dropna(axis=1, how="all")
+        # --- Income statement: latest year vs prior year ---
+        rev = self._stmt_val(income, "Total Revenue")
+        rev_py = self._stmt_val(income, "Total Revenue", 1)
+        gross = self._stmt_val(income, "Gross Profit")
+        op_inc = self._stmt_val(income, "Operating Income")
+        net = self._stmt_val(income, "Net Income")
+        net_py = self._stmt_val(income, "Net Income", 1)
+        gross_m = f"{gross / rev * 100:.1f}%" if gross is not None and rev else "n/a"
+        net_m = f"{net / rev * 100:.1f}%" if net is not None and rev else "n/a"
+        connection.privmsg(channel,
+            f"{ticker} Income FY{year} | Rev {f(rev)} ({self._pct_str(self._stmt_pct(rev, rev_py))}) | "
+            f"Gross {f(gross)} ({gross_m}) | OpInc {f(op_inc)} | Net {f(net)} ({net_m}, {self._pct_str(self._stmt_pct(net, net_py))})")
 
-            if selected.shape[0] > 0 and selected.shape[1] > 0:
-                col_date = selected.columns[0].strftime("%Y-%m-%d")
-                items = " ".join(
-                    f"{k}: {v:,.0f};" for k, v in selected.iloc[:, 0].dropna().items()
-                )
+        # --- Balance sheet: same fiscal year-end as the income statement ---
+        if balance is not None and balance.shape[1] > 0:
+            cash = self._stmt_val(balance, "Cash And Cash Equivalents")
+            assets = self._stmt_val(balance, "Total Assets")
+            debt = self._stmt_val(balance, "Total Debt")
+            equity = self._stmt_val(balance, "Stockholders Equity")
+            curr_a = self._stmt_val(balance, "Current Assets")
+            curr_l = self._stmt_val(balance, "Current Liabilities")
+            de = f"{debt / equity:.2f}x" if debt is not None and equity else "n/a"
+            cr = f"{curr_a / curr_l:.2f}x" if curr_a is not None and curr_l else "n/a"
+            connection.privmsg(channel,
+                f"{ticker} Balance {latest.strftime('%Y-%m-%d')} | Cash {f(cash)} | Assets {f(assets)} | "
+                f"Debt {f(debt)} | Equity {f(equity)} | D/E {de} | Current {cr}")
+        else:
+            connection.privmsg(channel, f"{ticker} Balance: no balance sheet data.")
 
-                message = f"[ {ticker} | {col_date}] {items}"
-            else:
-                message = f"[ {ticker} ] No matching line items available from the most recently filed quarterly income statement."
-
-            connection.privmsg(channel, message)
-
-        message = f"Recent statements summarised for {ticker}. If you have any issues, please contact one of the following: {'; '.join(self.admins)}"
-        connection.privmsg(channel, message)
+        # --- Cash flow statement: operating, capex, free cash flow ---
+        if cashflow is not None and cashflow.shape[1] > 0:
+            ocf = self._stmt_val(cashflow, "Operating Cash Flow")
+            ocf_py = self._stmt_val(cashflow, "Operating Cash Flow", 1)
+            capex = self._stmt_val(cashflow, "Capital Expenditure")  # negative in yfinance
+            fcf = (ocf + capex) if ocf is not None and capex is not None else None
+            fcf_m = f"{fcf / rev * 100:.1f}%" if fcf is not None and rev else "n/a"
+            connection.privmsg(channel,
+                f"{ticker} CashFlow FY{year} | OCF {f(ocf)} ({self._pct_str(self._stmt_pct(ocf, ocf_py))}) | "
+                f"CapEx {f(abs(capex)) if capex is not None else 'n/a'} | FCF {f(fcf)} ({fcf_m} of rev)")
+        else:
+            connection.privmsg(channel, f"{ticker} CashFlow: no cash flow data.")
 
     def handle_stock_quote(self, connection, sender, message, channel):
         """Handle !quote / .q command."""
