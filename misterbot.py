@@ -159,6 +159,19 @@ class IRCBot(irc.client.SimpleIRCClient):
             '.c': self.handle_crypto_prices,
             '.futures': self.handle_futures_prices,
             '.mgmt': self.get_mgmt,
+            '.div': self.handle_dividend,
+            '.compare': self.handle_compare,
+            '.perf': self.handle_performance,
+            '.analyst': self.handle_analyst,
+            '.earn': self.handle_earnings,
+            '.ta': self.handle_technicals,
+            '.insider': self.handle_insider,
+            '.short': self.handle_short_interest,
+            '.filings': self.handle_filings,
+            '.yieldcurve': self.handle_yield_curve,
+            '.yc': self.handle_yield_curve,
+            '.expense': self.handle_fund_expense,
+            '.convert': self.handle_currency_convert,
             '.help': self.display_help_prompt
         }
         # Flag to track SASL success
@@ -2167,7 +2180,14 @@ class IRCBot(irc.client.SimpleIRCClient):
         return (new - old) / abs(old) * 100.0
 
     def _pct_str(self, pct):
-        return f"{pct:+.1f}%" if pct is not None else "n/a"
+        if pct is None:
+            return "n/a"
+        try:
+            if pct != pct:  # NaN
+                return "n/a"
+        except Exception:
+            return "n/a"
+        return f"{pct:+.1f}%"
 
     def fetch_three_statements(self, connection, sender, message, channel):
         """Handle .stmts command — one IRC line per statement, annual, YoY."""
@@ -2239,6 +2259,360 @@ class IRCBot(irc.client.SimpleIRCClient):
                 f"CapEx {f(abs(capex)) if capex is not None else 'n/a'} | FCF {f(fcf)} ({fcf_m} of rev)")
         else:
             connection.privmsg(channel, f"{ticker} CashFlow: no cash flow data.")
+
+
+    # --- New commands, added 2026-12-04 ---
+    # All yfinance-only, except .filings (SEC submissions API, already used
+    # by fetch_sec_company_submissions) and .convert (yfinance FX tickers).
+    # Every handler sends at most a few short lines, under the 450-byte IRC limit.
+
+    def _clean_ticker(self, message, command):
+        """One ticker from a command, e.g. '.div $MSFT' -> 'MSFT'."""
+        ticker = re.sub(rf"^{re.escape(command)}", "", message).strip().upper()
+        ticker = re.sub(r"^\$", "", ticker)
+        return ticker.split()[0] if ticker else ""
+
+    def _info(self, ticker):
+        """yf info dict, or None if the ticker does not exist."""
+        try:
+            data = yf.Ticker(ticker).info
+        except Exception:
+            return None
+        return data if data and len(data) > 1 else None
+
+    def _price(self, data):
+        price = data.get("currentPrice")
+        return price if price is not None else data.get("regularMarketPrice")
+
+    def handle_dividend(self, connection, sender, message, channel):
+        """Handle .div command — dividend yield, rate, ex-date, payout."""
+        ticker = self._clean_ticker(message, ".div")
+        if not ticker:
+            connection.privmsg(channel, "Please enter a valid ticker, e.g. .div MSFT")
+            return
+        data = self._info(ticker)
+        if data is None:
+            connection.privmsg(channel, "Ticker does not exist.")
+            return
+        # dividendYield from yfinance is already in percent (0.84 = 0.84%)
+        dy = data.get("dividendYield")
+        if dy is None:
+            trailing = data.get("trailingAnnualDividendYield")
+            dy = trailing * 100.0 if trailing is not None else None
+        rate = data.get("dividendRate")
+        ex = data.get("exDividendDate")
+        ex_str = "n/a"
+        if ex:
+            try:
+                ex_str = datetime.utcfromtimestamp(ex).strftime("%Y-%m-%d")
+            except Exception:
+                pass
+        payout = data.get("payoutRatio")
+        five_y = data.get("fiveYearAvgDividendYield")
+        if not dy and rate is None:
+            connection.privmsg(channel, f"{ticker}: pays no dividend.")
+            return
+        dy_str = f"{dy:.2f}%" if dy is not None else "n/a"
+        rate_str = f"${rate:.2f}/yr" if rate is not None else "n/a"
+        payout_str = f"{payout * 100:.1f}%" if payout is not None else "n/a"
+        five_str = f"{five_y:.2f}%" if five_y is not None else "n/a"
+        connection.privmsg(channel,
+            f"{ticker} Div | Yield {dy_str} | Rate {rate_str} | Ex-div {ex_str} | Payout {payout_str} | 5y avg {five_str}")
+
+    def handle_compare(self, connection, sender, message, channel):
+        """Handle .compare command — up to 4 tickers, one line each."""
+        args = re.sub(r"^\.compare", "", message).strip().upper()
+        tickers = [re.sub(r"^\$", "", t) for t in args.split()[:4]]
+        if not tickers:
+            connection.privmsg(channel, "Please enter tickers, e.g. .compare AAPL MSFT NVDA")
+            return
+        for ticker in tickers:
+            data = self._info(ticker)
+            if data is None:
+                connection.privmsg(channel, f"{ticker}: ticker does not exist.")
+                continue
+            price = self._price(data)
+            prev = data.get("regularMarketPreviousClose")
+            chg = self._stmt_pct(price, prev)
+            pe = data.get("forwardPE") or data.get("trailingPE")
+            pe_str = f"{pe:.1f}" if pe is not None else "n/a"
+            dy = data.get("dividendYield")
+            dy_str = f"{dy:.2f}%" if dy is not None else "n/a"
+            connection.privmsg(channel,
+                f"{ticker}: ${price:.2f} ({self._pct_str(chg)}) | P/E {pe_str} | "
+                f"MCap {self.format_number(data.get('marketCap'))} | Div {dy_str}")
+
+    def handle_performance(self, connection, sender, message, channel):
+        """Handle .perf command — 1d/1w/1m/3m/1y returns and 52-week range."""
+        ticker = self._clean_ticker(message, ".perf")
+        if not ticker:
+            connection.privmsg(channel, "Please enter a valid ticker, e.g. .perf MSFT")
+            return
+        try:
+            hist = yf.Ticker(ticker).history(period="1y")
+        except Exception:
+            connection.privmsg(channel, f"{ticker}: could not fetch price history.")
+            return
+        if hist is None or len(hist) < 2:
+            connection.privmsg(channel, f"{ticker}: no price history.")
+            return
+        close = hist["Close"]
+        last = float(close.iloc[-1])
+        def ret(days):
+            # If history is shorter than the window, use the earliest close available.
+            idx = max(0, len(close) - 1 - days)
+            return self._stmt_pct(last, float(close.iloc[idx]))
+        hi = float(close.max())
+        lo = float(close.min())
+        connection.privmsg(channel,
+            f"{ticker} Perf | 1d {self._pct_str(self._stmt_pct(last, float(close.iloc[-2])))} | "
+            f"1w {self._pct_str(ret(5))} | 1m {self._pct_str(ret(21))} | "
+            f"3m {self._pct_str(ret(63))} | 1y {self._pct_str(ret(252))} | "
+            f"52w {lo:.2f}-{hi:.2f} ({self._pct_str(self._stmt_pct(last, hi))} from high)")
+
+    def handle_analyst(self, connection, sender, message, channel):
+        """Handle .analyst command — consensus rating and price target."""
+        ticker = self._clean_ticker(message, ".analyst")
+        if not ticker:
+            connection.privmsg(channel, "Please enter a valid ticker, e.g. .analyst MSFT")
+            return
+        data = self._info(ticker)
+        if data is None:
+            connection.privmsg(channel, "Ticker does not exist.")
+            return
+        rec = (data.get("recommendationKey") or "n/a").replace("_", " ")
+        mean = data.get("recommendationMean")
+        n = data.get("numberOfAnalystOpinions")
+        target = data.get("targetMeanPrice")
+        price = self._price(data)
+        upside = self._stmt_pct(target, price)
+        parts = [f"{ticker} Analyst | {rec}"]
+        if mean is not None and n is not None:
+            parts[0] += f" ({mean:.2f}, {n} analysts)"
+        if target is not None:
+            parts.append(f"Target ${target:.2f} ({self._pct_str(upside)})")
+        else:
+            parts.append("Target n/a")
+        if data.get("targetLowPrice") is not None and data.get("targetHighPrice") is not None:
+            parts.append(f"Range ${data.get('targetLowPrice'):.2f}-${data.get('targetHighPrice'):.2f}")
+        connection.privmsg(channel, " | ".join(parts))
+
+    def handle_earnings(self, connection, sender, message, channel):
+        """Handle .earn command — next earnings date and last surprise."""
+        ticker = self._clean_ticker(message, ".earn")
+        if not ticker:
+            connection.privmsg(channel, "Please enter a valid ticker, e.g. .earn MSFT")
+            return
+        try:
+            dates = yf.Ticker(ticker).get_earnings_dates(limit=4)
+        except Exception:
+            connection.privmsg(channel, f"{ticker}: could not fetch earnings dates.")
+            return
+        if dates is None or len(dates) == 0:
+            connection.privmsg(channel, f"{ticker}: no earnings dates found.")
+            return
+        next_row = dates.iloc[0]
+        next_date = str(next_row.name.date()) if hasattr(next_row.name, "date") else str(next_row.name)
+        est = next_row.get("EPS Estimate")
+        est_str = f"est EPS ${est:.2f}" if est is not None and est == est else ""
+        last = None
+        for _, row in dates.iterrows():
+            reported = row.get("Reported EPS")
+            if reported is not None and reported == reported:
+                last = row
+                break
+        if last is None:
+            connection.privmsg(channel, f"{ticker} Earnings | Next {next_date} {est_str}")
+            return
+        last_date = str(last.name.date()) if hasattr(last.name, "date") else str(last.name)
+        surprise = last.get("Surprise(%)")
+        surprise_str = f"{surprise:+.1f}%" if surprise is not None and surprise == surprise else "n/a"
+        connection.privmsg(channel,
+            f"{ticker} Earnings | Next {next_date} {est_str} | Last {last_date}: "
+            f"reported ${last.get('Reported EPS'):.2f} vs est ${last.get('EPS Estimate'):.2f} ({surprise_str})")
+
+    def handle_technicals(self, connection, sender, message, channel):
+        """Handle .ta command — RSI(14), 50/200-day averages, beta."""
+        ticker = self._clean_ticker(message, ".ta")
+        if not ticker:
+            connection.privmsg(channel, "Please enter a valid ticker, e.g. .ta MSFT")
+            return
+        try:
+            hist = yf.Ticker(ticker).history(period="1y")
+        except Exception:
+            connection.privmsg(channel, f"{ticker}: could not fetch price history.")
+            return
+        if hist is None or len(hist) < 200:
+            connection.privmsg(channel, f"{ticker}: not enough price history (need 200 days).")
+            return
+        close = hist["Close"]
+        last = float(close.iloc[-1])
+        sma50 = float(close.tail(50).mean())
+        sma200 = float(close.tail(200).mean())
+        delta = close.diff()
+        gain = delta.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean()
+        loss = (-delta.clip(upper=0)).ewm(alpha=1 / 14, adjust=False).mean()
+        rs = gain.iloc[-1] / loss.iloc[-1] if loss.iloc[-1] else None
+        rsi = 100 - (100 / (1 + rs)) if rs is not None else None
+        rsi_str = f"{rsi:.0f}" if rsi is not None else "n/a"
+        data = self._info(ticker)
+        beta = data.get("beta") if data else None
+        beta_str = f"{beta:.2f}" if beta is not None else "n/a"
+        connection.privmsg(channel,
+            f"{ticker} TA | Price ${last:.2f} | RSI(14) {rsi_str} | "
+            f"SMA50 ${sma50:.2f} ({'above' if last > sma50 else 'below'}) | "
+            f"SMA200 ${sma200:.2f} ({'above' if last > sma200 else 'below'}) | Beta {beta_str}")
+
+    def handle_insider(self, connection, sender, message, channel):
+        """Handle .insider command — most recent insider transactions."""
+        ticker = self._clean_ticker(message, ".insider")
+        if not ticker:
+            connection.privmsg(channel, "Please enter a valid ticker, e.g. .insider MSFT")
+            return
+        try:
+            txns = yf.Ticker(ticker).insider_transactions
+        except Exception:
+            connection.privmsg(channel, f"{ticker}: could not fetch insider transactions.")
+            return
+        if txns is None or len(txns) == 0:
+            connection.privmsg(channel, f"{ticker}: no recent insider transactions.")
+            return
+        for _, row in txns.head(3).iterrows():
+            text = str(row.get("Text") or "").strip()
+            action = text.split(" at price")[0] if text else "Transaction"
+            name = str(row.get("Insider") or "n/a").title()
+            date = row.get("Start Date")
+            date_str = str(date.date()) if hasattr(date, "date") else str(date)
+            shares = row.get("Shares")
+            value = row.get("Value")
+            msg = f"{ticker} Insider {date_str} | {name} ({row.get('Position') or 'n/a'}) | {action}"
+            if shares is not None:
+                msg += f" {int(shares):,} shares"
+            if value:
+                msg += f" (${self.format_number(value)})"
+            connection.privmsg(channel, msg)
+
+    def handle_short_interest(self, connection, sender, message, channel):
+        """Handle .short command — short interest, float, days to cover."""
+        ticker = self._clean_ticker(message, ".short")
+        if not ticker:
+            connection.privmsg(channel, "Please enter a valid ticker, e.g. .short MSFT")
+            return
+        data = self._info(ticker)
+        if data is None:
+            connection.privmsg(channel, "Ticker does not exist.")
+            return
+        short = data.get("sharesShort")
+        pct_float = data.get("shortPercentOfFloat")
+        ratio = data.get("shortRatio")
+        pct_str = f"{pct_float * 100:.2f}% of float" if pct_float is not None else "% of float n/a"
+        ratio_str = f"{ratio:.1f}" if ratio is not None else "n/a"
+        connection.privmsg(channel,
+            f"{ticker} Short | Shares short {self.format_number(short)} | {pct_str} | Days to cover {ratio_str}")
+
+    def handle_filings(self, connection, sender, message, channel):
+        """Handle .filings command — latest 10-K / 10-Q / 8-K from the SEC."""
+        ticker = self._clean_ticker(message, ".filings")
+        if not ticker:
+            connection.privmsg(channel, "Please enter a valid ticker, e.g. .filings MSFT")
+            return
+        try:
+            data = self.fetch_sec_company_submissions(ticker)
+        except Exception as e:
+            connection.privmsg(channel, f"{ticker}: could not fetch SEC filings: {e}")
+            return
+        if isinstance(data, str):
+            connection.privmsg(channel, data)
+            return
+        recent = data.get("filings", {}).get("recent", {})
+        forms = recent.get("form", [])
+        dates = recent.get("filingDate", [])
+        wanted = ("10-K", "10-Q", "8-K", "S-1", "20-F")
+        found = []
+        for form, date in zip(forms, dates):
+            if form in wanted:
+                found.append(f"{date} {form}")
+            if len(found) >= 5:
+                break
+        if not found:
+            connection.privmsg(channel, f"{ticker}: no recent 10-K / 10-Q / 8-K filings.")
+            return
+        connection.privmsg(channel, f"{ticker} Filings | " + " | ".join(found))
+
+    def handle_yield_curve(self, connection, sender, message, channel):
+        """Handle .yieldcurve / .yc command — US Treasury yields."""
+        yields = {}
+        for symbol, label in [("^IRX", "13W"), ("^FVX", "5Y"), ("^TNX", "10Y"), ("^TYX", "30Y")]:
+            try:
+                data = yf.Ticker(symbol).info
+                price = data.get("regularMarketPrice") or data.get("currentPrice")
+                if price is not None:
+                    yields[label] = float(price)
+            except Exception:
+                continue
+        if not yields:
+            connection.privmsg(channel, "Could not fetch Treasury yields.")
+            return
+        parts = [f"{label} {yields[label]:.2f}%" for label in ("13W", "5Y", "10Y", "30Y") if label in yields]
+        if "5Y" in yields and "10Y" in yields:
+            parts.append(f"5s10s {yields['10Y'] - yields['5Y']:+.2f}pp")
+        if "10Y" in yields and "30Y" in yields:
+            parts.append(f"10s30s {yields['30Y'] - yields['10Y']:+.2f}pp")
+        connection.privmsg(channel, "US Yield Curve | " + " | ".join(parts))
+
+    def handle_fund_expense(self, connection, sender, message, channel):
+        """Handle .expense command — fund expense ratio vs category average."""
+        ticker = self._clean_ticker(message, ".expense")
+        if not ticker:
+            connection.privmsg(channel, "Please enter a valid ticker, e.g. .expense SPY")
+            return
+        try:
+            data = yf.Ticker(ticker).funds_data
+            ops = data.fund_operations
+        except Exception as e:
+            connection.privmsg(channel, f"{ticker}: could not fetch fund data: {e}")
+            return
+        if ops is None or "Annual Report Expense Ratio" not in ops.index:
+            connection.privmsg(channel, f"{ticker}: no expense ratio found (not a fund?).")
+            return
+        row = ops.loc["Annual Report Expense Ratio"]
+        exp = row.get(ticker) if ticker in row else None
+        cat = row.get("Category Average")
+        turnover = None
+        if "Annual Holdings Turnover" in ops.index:
+            turnover = ops.loc["Annual Holdings Turnover"].get(ticker)
+        exp_str = f"{exp * 100:.2f}%" if exp is not None else "n/a"
+        msg = f"{ticker} Expense | {exp_str}"
+        if cat is not None:
+            msg += f" vs category {cat * 100:.2f}%"
+        if turnover is not None:
+            msg += f" | Turnover {turnover * 100:.1f}%"
+        connection.privmsg(channel, msg)
+
+    def handle_currency_convert(self, connection, sender, message, channel):
+        """Handle .convert command — convert an amount, e.g. .convert 100 GBP USD."""
+        parts = re.sub(r"^\.convert", "", message).strip().upper().split()
+        if len(parts) != 3:
+            connection.privmsg(channel, "Usage: .convert <amount> <from> <to>, e.g. .convert 100 GBP USD")
+            return
+        try:
+            amount = float(parts[0])
+        except ValueError:
+            connection.privmsg(channel, "Usage: .convert <amount> <from> <to>, e.g. .convert 100 GBP USD")
+            return
+        src, dst = parts[1], parts[2]
+        if src == dst:
+            connection.privmsg(channel, f"{amount:g} {src} = {amount:g} {dst}")
+            return
+        try:
+            data = yf.Ticker(f"{src}{dst}=X").info
+            rate = data.get("regularMarketPrice") or data.get("currentPrice")
+        except Exception:
+            rate = None
+        if rate is None:
+            connection.privmsg(channel, f"Could not fetch {src}/{dst} rate.")
+            return
+        connection.privmsg(channel, f"{amount:g} {src} = {amount * rate:,.2f} {dst} (rate {rate:.4f})")
 
     def handle_stock_quote(self, connection, sender, message, channel):
         """Handle !quote / .q command."""
