@@ -136,6 +136,7 @@ class IRCBot(irc.client.SimpleIRCClient):
             '!seen': self.handle_last_seen,
             '!quote': self.handle_stock_quote,
             '.q': self.handle_stock_quote,
+            '.holdings': self.fetch_top_holdings,
             '.stmts': self.fetch_three_statements,
             '.w': self.fetch_wikipedia_description,
             '.news': self.handle_stock_news,
@@ -1576,6 +1577,44 @@ class IRCBot(irc.client.SimpleIRCClient):
 
         if len('message_10') > 0:
             connection.privmsg(channel, message_10)
+
+    def fetch_top_holdings(self, connection, sender, message, channel):
+        """Handle .holdings command."""
+
+        ticker = re.sub(r"^\.holdings ", "", message)
+        ticker = re.sub(r"^ ", "", ticker)
+
+        if re.match("^\$", ticker):
+            ticker = re.sub(r"^\$", "", ticker)
+
+        if ticker == "":
+            connection.privmsg(channel, f"Please enter a valid ticker, e.g. $MSFT, MSFT, $msft, msft")
+            return
+
+        stock = yf.Ticker(ticker)
+
+        if len(stock.info) < 2:
+            connection.privmsg(channel, f"Ticker does not exist.")
+            return
+
+        data = stock.funds_data
+
+        if data is None:
+            connection.privmsg(channel, f"{ticker} is not a fund.")
+            return
+
+        try:
+            if data.top_holdings is None:
+                connection.privmsg(channel, f"Cannot find top holdings for {ticker}.")
+                return
+        except yf.exceptions.YFDataException as e:
+            if "No Fund data found" in str(e):
+                connection.privmsg(channel, f"{ticker} is not a fund.")
+                return
+
+        holdings = data.top_holdings
+        message = "Top holdings: " + ", ".join(holdings.reset_index().apply(lambda r: f"{r['Symbol']} ({r['Name']}) {r['Holding Percent']*100:.1f}%", axis=1))
+        connection.privmsg(channel, message)
 
     def handle_stock_news(self, connection, sender, message, channel):
         """Handle .news command."""
