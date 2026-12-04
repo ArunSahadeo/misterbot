@@ -2369,6 +2369,21 @@ class IRCBot(irc.client.SimpleIRCClient):
 
         connection.privmsg(channel, message)
 
+        data = stock.funds_data
+
+        if data is None:
+            return
+
+        try:
+            if data.top_holdings is None:
+                return
+        except yf.exceptions.YFDataException as e:
+            if "No Fund data found" in str(e):
+                return
+
+        message = "Expenses: " + ", ".join(data.fund_operations.loc[['Annual Report Expense Ratio']].reset_index().apply(lambda r: f"{r['Attributes']}: {r[ticker.upper()]*100:.1f}% ({ticker.upper()}) {r['Category Average']*100:.1f}% (Category Average)", axis=1))
+        connection.privmsg(channel, message)
+
     def handle_metals_prices(self, connection, sender, message, channel):
         """Handle .metals command."""
 
