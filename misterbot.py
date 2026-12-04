@@ -773,7 +773,7 @@ class IRCBot(irc.client.SimpleIRCClient):
                 logger.debug(f"Exception fetching LinkedIn post: {str(e)}")
                 return
 
-        if domain in ["reuters.com", "apnews.com"]:
+        if domain in ["reuters.com", "apnews.com", "nytimes.com", "thetimes.com"]:
             actual_url = f"https://news.google.com/rss/search?q={url}"
             headers = {
                 "User-Agent": f"IRCInvestmentBot/1.0 ({self.owner_email})",
