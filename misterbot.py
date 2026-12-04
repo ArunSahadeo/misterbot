@@ -773,6 +773,47 @@ class IRCBot(irc.client.SimpleIRCClient):
                 logger.debug(f"Exception fetching LinkedIn post: {str(e)}")
                 return
 
+        if domain in ["reuters.com", "apnews.com"]:
+            actual_url = f"https://news.google.com/rss/search?q={url}"
+            headers = {
+                "User-Agent": f"IRCInvestmentBot/1.0 ({self.owner_email})",
+                "Accept": "application/rss+xml, application/xml, text/xml, */*"
+            }
+
+            try:
+                response = requests.get(actual_url, headers=headers, timeout=15)
+
+                if response.status_code == 200:
+                    rss_feed = response.text
+                    logger.debug(f"Successfully queried Google News RSS feed for {domain}.")
+
+                    with open('./rss.txt', 'w') as rss_file:
+                        print(rss_feed, file=rss_file)
+                        rss_file.close()
+                        logger.debug(f"Successfully queried Google News RSS feed for {domain} into a text file.")
+
+                    try:
+                        soup = BeautifulSoup(rss_feed, features="xml")
+                        item = soup.find("item")
+
+                        if item is None:
+                            logger.debug(f"Item does not exist in Google News RSS feed for {domain}.")
+
+                        title = item.find("title")
+
+                        if title is None:
+                            logger.debug(f"Title does not exist in Google News RSS feed for {domain}.")
+
+                        title = title.contents[0]
+
+                        if title != "Google News":
+                            message = f"[ {title} ]"
+                    except Exception as e:
+                        logger.debug(f"Exception parsing RSS feed from Google News for {domain}: {str(e)})")
+            except Exception as e:
+                logger.debug(f"Exception fetching Google News RSS link for {domain}: {str(e)}")
+                return
+
         if len(message) > 0:
             logger.debug(f"Queried {url} directly, so not using Playwright.")
             connection.privmsg(channel, f"{message}")
