@@ -1817,12 +1817,17 @@ class IRCBot(irc.client.SimpleIRCClient):
             "Accept": "application/html, */*"
         }
 
-        url = "https://tradingeconomics.com/country-list/interest-rate"
+        url = "https://www.global-rates.com/en/interest-rates/central-banks/"
         message = ""
         response = requests.get(url, headers=headers, timeout=10)
 
         if response.status_code == 200:
             html_content = response.text
+
+            with open('./rates.txt', 'w') as html_file:
+                print(html_content, file=html_file)
+                html_file.close()
+                logger.debug(f"Successfully queried base rates into a text file.")
 
             try:
                 tree = html.fromstring(html_content)
@@ -1830,7 +1835,7 @@ class IRCBot(irc.client.SimpleIRCClient):
                 countries = [
                     'United States',
                     'United Kingdom',
-                    'Euro Area'
+                    'Europe'
                 ]
 
                 for index, country in enumerate(countries):
@@ -1840,6 +1845,7 @@ class IRCBot(irc.client.SimpleIRCClient):
                     base_rate_element = base_rate_element.decode('ascii')
                     base_rate_element = re.sub('<[^<]+?>', '', base_rate_element)
                     base_rate = base_rate_element.strip()
+                    base_rate = base_rate.replace("%", "").replace(" ", "")
                     message += f"{country}: {base_rate}%"
 
                     if not is_last:
