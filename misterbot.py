@@ -138,6 +138,7 @@ class IRCBot(irc.client.SimpleIRCClient):
             '.q': self.handle_stock_quote,
             '.holdings': self.fetch_top_holdings,
             '.stmts': self.fetch_three_statements,
+            '.ministers': self.fetch_finance_ministers,
             '.w': self.fetch_wikipedia_description,
             '.news': self.handle_stock_news,
             '.reports': self.fetch_latest_reports,
@@ -2613,6 +2614,96 @@ class IRCBot(irc.client.SimpleIRCClient):
             connection.privmsg(channel, f"Could not fetch {src}/{dst} rate.")
             return
         connection.privmsg(channel, f"{amount:g} {src} = {amount * rate:,.2f} {dst} (rate {rate:.4f})")
+
+    def fetch_finance_ministers(self, connection, sender, message, channel):
+        """Handle .ministers command."""
+
+        # Wikipedia requires a custom User-Agent identifying your application/contact
+        headers = {
+            'User-Agent': f'IRCInvestmentBot/1.0 ({self.owner_email})'
+        }
+
+        countries = []
+        message_2 = ""
+
+        url = f"https://en.wikipedia.org/wiki/G7"
+        response = requests.get(url, headers=headers)
+
+        if response.status_code == 200:
+            try:
+                tree = html.fromstring(response.text)
+                rows = tree.xpath(
+                    "//caption[normalize-space() = 'Leaders of G7 members']"
+                    "/following-sibling::tbody/tr[td]"
+                )
+
+                for row in rows:
+                    country = {
+                        "name": row.xpath("normalize-space(th)"),
+                        "finance_minister": row.xpath("normalize-space(td[4])"),
+                        "central_bank_governor": row.xpath("normalize-space(td[6])")
+                    }
+
+                    if len(country["name"].strip()) < 1:
+                        continue
+
+                    if country["name"] == "European Union":
+                        country["name"] = "EU"
+                    elif country["name"] == "United States":
+                        country["name"] = "USA"
+                    elif country["name"] == "United Kingdom":
+                        country["name"] = "UK"
+
+                    countries.append(country)
+            except Exception as e:
+                logger.debug("Could not fetch finance ministers.")
+        else:
+            logger.debug(f"Could not fetch finance ministers due to {response.status_code} error.")
+
+        if len(countries) > 0:
+            message = "G7: " + ", ".join(f"{c['name']} (FM: {c['finance_minister']}, CB: {c['central_bank_governor']})" for c in countries)
+
+        url = f"https://en.wikipedia.org/wiki/International_Monetary_Fund"
+        response = requests.get(url, headers=headers)
+
+        if response.status_code == 200:
+            try:
+                tree = html.fromstring(response.text)
+                imf_director = tree.xpath(
+                    "//section[@aria-labelledby='List_of_Managing_Directors']/table/tbody/tr[last()]/td[3]//text()"
+                )
+                message_2 = f"IMF Managing Director: {imf_director[0]}"
+            except Exception as e:
+                logger.debug("Could not fetch IMF managing director.")
+        else:
+            logger.debug(f"Could not fetch IMF managing director due to {response.status_code} error.")
+
+        url = f"https://en.wikipedia.org/wiki/World_Bank_Group"
+        response = requests.get(url, headers=headers)
+
+        if response.status_code == 200:
+            try:
+                tree = html.fromstring(response.text)
+                world_bank_chief_economist = tree.xpath(
+                    "//section[@aria-labelledby='Chief_economists']/table/tbody/tr[last()]/td[1]//text()"
+                )
+
+                if len(message_2) > 0:
+                    message_2 += ", "
+
+                message_2 += f"World Bank Chief Economist: {world_bank_chief_economist[0]}"
+            except Exception as e:
+                logger.debug("Could not fetch World Bank chief economist.")
+        else:
+            logger.debug(f"Could not fetch World Bank chief economist due to {response.status_code} error.")
+
+        if len(message) < 1:
+            message = "Unable to find the following: G7 finance ministers and central bank governors, IMF managing director, World Bank chief economist."
+
+        connection.privmsg(channel, message)
+
+        if len(message_2) > 0:
+            connection.privmsg(channel, message_2)
 
     def handle_stock_quote(self, connection, sender, message, channel):
         """Handle !quote / .q command."""
