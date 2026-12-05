@@ -558,28 +558,26 @@ class IRCBot(irc.client.SimpleIRCClient):
                         logger.debug("Timeout waiting for FT blockquote.")
 
                 if "youtube.com" in url:
+                    actual_url = f"https://mattw.io/youtube-metadata/?url={quote_plus(url)}&submit=true"
+                    logger.debug(f"The proxy URL for the YouTube video: {actual_url}")
+                    response = page.goto(actual_url, wait_until="networkidle", timeout=10000)
+
                     try:
-                        page.wait_for_selector("ytd-channel-name a", timeout=15000)
-                        logger.debug("✅ Found main channel name")
-                        channel_element = page.query_selector('ytd-channel-name a')
-                        title = page_title
+                        page.wait_for_selector("#snippet > pre", timeout=15000)
+                        logger.debug("✅ Found YouTube Data API snippet for video")
+                        snippet = page.query_selector('#snippet > pre')
+                        logger.debug("✅ Querying JSON payload from YouTube Data API")
+                        video_title = snippet.evaluate('el => JSON.parse(el.innerText.replaceAll("\\n", ""))["title"]')
+                        channel_name = snippet.evaluate('el => JSON.parse(el.innerText.replaceAll("\\n", ""))["channelTitle"]')
 
-                        if channel_element:
-                            logger.debug("✅ Found main channel name element")
-                            channel_name = channel_element.inner_text().strip()
-                            new_title = re.sub(r"- YouTube$", "- " + channel_name, title)
-
-                            if title != new_title:
-                                title = new_title
-
-                            if title.startswith('-'):
-                                title_element = page.query_selector('#title > h1 > yt-formatted-string')
-                                title_element_text = title_element.inner_text().strip()
-                                title = title_element_text + ' ' + title
+                        if video_title and channel_name:
+                            title = f"{video_title} - {channel_name} - YouTube"
+                        else:
+                            title = "YouTube Title Not Found"
 
                         message = f"[ {title} ]"
                     except TimeoutError:
-                        logger.debug("Timeout waiting for YouTube channel name.")
+                        logger.debug("Timeout waiting for YouTube channel / video name.")
 
                 if "instagram.com" in url:
                     try:
