@@ -32,13 +32,14 @@ from helpers.SECCorporateRosterParser import SECCorporateRosterParser
 logging.basicConfig(level=logging.DEBUG, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
 IRC_MAX_LENGTH = 450  # Safe byte threshold for standard IRC line length
+current_command = ""
 _original_privmsg = irc.client.ServerConnection.privmsg
 
 def _global_safe_privmsg(self, target, message):
   """Global hook replacing ServerConnection.privmsg to catch long messages."""
   try:
     encoded_msg = message.encode("utf-8")
-    if len(encoded_msg) > IRC_MAX_LENGTH:
+    if len(encoded_msg) > IRC_MAX_LENGTH and current_command not in [".t"]:
       raise irc.client.MessageTooLong(
           f"Outgoing message to {target} exceeds limit ({len(encoded_msg)}"
           " bytes)."
@@ -383,6 +384,8 @@ class IRCBot(irc.client.SimpleIRCClient):
             if command in self.command_handlers:
                 try:
                     self.current_command = command
+                    global current_command
+                    current_command = command
                     self.command_handlers[command](connection, sender, message, channel)
                 except Exception as e:
                     if command not in self.custom_error_commands:
