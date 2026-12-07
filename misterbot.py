@@ -2828,8 +2828,8 @@ class IRCBot(irc.client.SimpleIRCClient):
         else:
             relative_change = 'N/A'
 
-        fcf = data.get("freeCashflow", "N/A")
-        ebitda = data.get("ebitda", "N/A")
+        fcf = data.get("freeCashflow", 0)
+        ebitda = data.get("ebitda", 0)
         trailing_eps = data.get("trailingEps", 0.0)
         forward_eps = data.get("forwardEps", 0.0)
 
