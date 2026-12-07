@@ -2828,7 +2828,12 @@ class IRCBot(irc.client.SimpleIRCClient):
         else:
             relative_change = 'N/A'
 
-        message = f"{ticker}: {format(price, '.2f')} {absolute_change_format_start}{absolute_change_symbol}{format(absolute_change, '.2f')}{absolute_change_format_end} {relative_change_format_start}{relative_change_percent_symbol}{relative_change}{relative_change_format_end} AH: {after_hours_change_format_start}{after_hours_change_percent_symbol}{format(after_hours_change_percent, '.2f')}%{after_hours_change_format_end} | {stock_name} (Industry: {industry}) (Sector: {sector}) (Exchange: {exchange}) | Div: {dividend} | P/E: {pe_ratio} | MCap: {self.format_number(market_cap)} | 52WR: {fifty_two_week_range} | V: {volume} | Year Founded: {year_founded}"
+        fcf = data.get("freeCashflow", "N/A")
+        ebitda = data.get("ebitda", "N/A")
+        trailing_eps = data.get("trailingEps", 0.0)
+        forward_eps = data.get("forwardEps", 0.0)
+
+        message = f"{ticker}: {format(price, '.2f')} {absolute_change_format_start}{absolute_change_symbol}{format(absolute_change, '.2f')}{absolute_change_format_end} {relative_change_format_start}{relative_change_percent_symbol}{relative_change}{relative_change_format_end} AH: {after_hours_change_format_start}{after_hours_change_percent_symbol}{format(after_hours_change_percent, '.2f')}%{after_hours_change_format_end} | {stock_name} (Industry: {industry}) (Sector: {sector}) (Exchange: {exchange}) | Div: {dividend} | P/E: {pe_ratio} | MCap: {self.format_number(market_cap)} | 52WR: {fifty_two_week_range} | V: {volume} | FCF: {self.format_number(fcf)} | Trailing EPS: {trailing_eps} | Forward EPS: {forward_eps} | EBITDA: {self.format_number(ebitda)} | Year Founded: {year_founded}"
 
         if 'N/A' in industry and 'N/A' in sector:
             logger.debug(f"Supposedly unavailable ticker data: {str(data)}")
