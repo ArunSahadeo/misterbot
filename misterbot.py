@@ -1211,6 +1211,7 @@ class IRCBot(irc.client.SimpleIRCClient):
                     message = 'No URIs are invoked.'
 
                     if ".reports" in requested_command:
+                        message_2 = "You can pass a report to the command to return only that report, e.g. .reports Jobs Report, or alternatively just pass .reports by itself to return all reports listed above."
                         tree = ast.parse(source_code)
 
                         for node in ast.walk(tree):
