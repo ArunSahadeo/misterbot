@@ -1,12 +1,34 @@
 import json
+import os
 import re
+
 import requests
 from bs4 import BeautifulSoup
 from bs4.element import Comment
-import os
+
 
 class SECCorporateRosterParser:
     logger = None
+
+    # Allows names such as "Harvey C. Jones", "Jen-Hsun Huang" and
+    # "Donald F. Robertson Jr." in Item 5.02 appointment/departure text.
+    NAME_PATTERN = (
+        r"[A-Z][a-z]+(?:-[A-Z][a-z]+)?"
+        r"(?:\s+(?:[A-Z]\.|[A-Z][a-z]+))?"
+        r"\s+[A-Z][a-z]+(?:-[A-Z][a-z]+)?"
+        r"(?:\s+(?:Jr\.|Sr\.|II|III|IV))?"
+    )
+
+    DIRECTOR_ROLE_RANK = {
+        "Director": 1,
+        "Lead Independent Director": 2,
+        "Board Chair": 3,
+    }
+
+    def _log(self, level, message, *args):
+        """Log via the logger injected by misterbot, if one has been set."""
+        if self.logger is not None:
+            getattr(self.logger, level)(message, *args)
 
     def __init__(self, ticker, user_agent_email, capedge_session_token):
         """
@@ -22,18 +44,34 @@ class SECCorporateRosterParser:
         self.company_name = None
         self.recent_filings = None
         self.capedge_session_token = capedge_session_token
+        self._proxy_director_count = 0
 
         self.TITLE_MAP = {
             # CEO patterns
             r"^(?!.*?\bformer\b).*\b(ceo|chief executive officer|chief executive|md|managing director)\b": "CEO",
             # CFO patterns
             r"^(?!.*?\bformer\b).*\b(cfo|chief financial officer|chief financial)\b": "CFO",
-            # President / COO patterns: Matches COO, or President strictly NOT followed by qualifiers like "Global Affairs" or "Vice Chairman"
-            r"^(?!.*?\bformer\b).*\b(coo|chief operating officer|president(?!\s*(?:,|and)\s*(?:global|vice|chair|director)))\b": "President / COO",
-            # Board Chair / COB patterns
-            r"^(?!.*?\bformer\b).*\b(chair|cob|chairman|chairwoman)\b": "Board Chair",
-            # Lead Independent Director
-            r"^(?!.*?\bformer\b).*\b(lead independent director)\b": "Lead Independent Director",
+            # Lead Independent Director (before the generic chair pattern)
+            r"^(?!.*?\bformer\b).*\b(lead independent director|lead director)\b": "Lead Independent Director",
+            # Board Chair / COB patterns.  A vice/deputy chair or a committee
+            # chair is not chair of the whole board.
+            (
+                r"^(?!.*?\bformer\b)"
+                r"(?!.*\b(?:vice|deputy)[-\s]+(?:chair|chairman|chairwoman|chairperson)\b)"
+                r"(?!.*\bcommittee\s+(?:chair|chairman|chairwoman|chairperson)\b)"
+                r"(?!.*\b(?:chair|chairman|chairwoman|chairperson)\s+of\s+(?:the\s+)?"
+                r"(?:audit|compensation|nominating|governance|finance|risk)\s+committee\b)"
+                r".*\b(cob|chairman|chairwoman|chairperson|board chair|"
+                r"chair of (?:the )?board|chair)\b"
+            ): "Board Chair",
+            # President / COO patterns.  "Vice President" is not the company
+            # President, and a divisional/functional president is not COO.
+            (
+                r"^(?!.*?\bformer\b).*\b(coo|chief operating officer|"
+                r"(?<!vice\s)(?<!vice-)president"
+                r"(?!\s*(?:,|of|for)\s*(?:global|international|regional|division|"
+                r"business|sales|marketing)))\b"
+            ): "President / COO",
         }
 
         self.TITLE_KEYWORDS = [
@@ -44,9 +82,13 @@ class SECCorporateRosterParser:
             "CFO",
             "CEO",
             "COB",
+            "Chair",
             "Chairman",
+            "Chairwoman",
+            "Chairperson",
             "Lead",
             "Executive",
+            "Co-founder",
             "Founder",
             "Operating",
             "Director",
@@ -69,34 +111,190 @@ class SECCorporateRosterParser:
         }
 
     def tag_visible(self, element):
-        if element.parent.name in ['style', 'script', 'head', 'title', 'meta', '[document]'] or isinstance(element, Comment):
+        parent_name = element.parent.name if element.parent else None
+        if parent_name in ['style', 'script', 'head', 'title', 'meta', '[document]'] or isinstance(element, Comment):
             return False
 
         return True
 
+    def _role_from_title(self, raw_title, wanted_roles):
+        """Return the first TITLE_MAP role in wanted_roles matching a title."""
+        if not raw_title:
+            return None
+        for pattern, mapped_title in self.TITLE_MAP.items():
+            if mapped_title in wanted_roles and re.search(pattern, raw_title, re.IGNORECASE):
+                return mapped_title
+        return None
+
+    def _company_core_name(self):
+        """Company name without legal suffix, e.g. MICROSOFT CORP -> MICROSOFT."""
+        if not self.company_name:
+            return ""
+        core = re.sub(
+            r"\b(?:corporation|corp|incorporated|inc|limited|ltd|llc|company|co)\b\.?",
+            "",
+            self.company_name,
+            flags=re.IGNORECASE,
+        )
+        return " ".join(core.replace(",", " ").split()).strip()
+
+    def _is_company_qualifier(self, qualifier):
+        qualifier = " ".join(str(qualifier or "").split()).strip(" .")
+        if not qualifier:
+            return True
+        lowered = qualifier.lower()
+        if lowered in {"the company", "company", "the registrant", "registrant"}:
+            return True
+        core = self._company_core_name().lower()
+        if not core:
+            return False
+        # "Microsoft" / "Microsoft Corporation" is the company itself;
+        # "Microsoft Commercial Business" is a division, not the company.
+        return lowered in {
+            core,
+            f"{core} corporation",
+            f"{core} corp",
+            f"{core} inc",
+            f"{core} incorporated",
+            f"{core} limited",
+            f"{core} ltd",
+        }
+
+    def _executive_role_from_title(self, raw_title):
+        role = self._role_from_title(raw_title, {"CEO", "CFO", "President / COO"})
+        if not role or not raw_title:
+            return role
+
+        if role == "CEO":
+            qualifier_match = re.search(
+                r"\b(?:ceo|chief executive officer)\b\s*(?:,|of|for)\s+([^,;]+)",
+                raw_title,
+                re.IGNORECASE,
+            )
+            if qualifier_match:
+                qualifier = qualifier_match.group(1).strip(" .")
+                if qualifier and not self._is_company_qualifier(qualifier):
+                    return f"CEO ({qualifier})"
+                return "CEO"
+
+            # Preserve qualifiers such as "CEO, Square Wave Ventures" in the
+            # same way normalize_title() historically did.
+            match = re.match(r"(?i)CEO\s+(?!and\b)([^/]+)$", raw_title.strip())
+            if match:
+                qualifier = match.group(1).strip(" .,")
+                if qualifier and not self._is_company_qualifier(qualifier):
+                    return f"CEO ({qualifier})"
+            return "CEO"
+
+        if role == "President / COO":
+            if re.search(r"\bvice[-\s]+chair\b", raw_title, re.IGNORECASE) and re.search(
+                r"\bpresident\b", raw_title, re.IGNORECASE
+            ):
+                return "Vice Chair / President"
+
+            qualifier_match = re.search(
+                r"\bpresident\b\s*(?:,|of|for)\s+([^,;]+)",
+                raw_title,
+                re.IGNORECASE,
+            )
+            if qualifier_match:
+                qualifier = qualifier_match.group(1).strip(" .")
+                if qualifier and not self._is_company_qualifier(qualifier):
+                    return f"President ({qualifier})"
+            return role
+
+        return role
+
+    def _board_role_from_title(self, raw_title):
+        role = self._role_from_title(
+            raw_title, {"Board Chair", "Lead Independent Director"}
+        )
+        if role:
+            return role
+        if raw_title and re.search(r"\bdirector\b", raw_title, re.IGNORECASE):
+            return "Director"
+        return None
+
+    @staticmethod
+    def _clean_person_name(name):
+        name = " ".join(str(name or "").replace("\xa0", " ").split())
+        name = name.strip(" ,;:-")
+        # Guard against merged occupation text such as "John Collison Co-"
+        # from "John Collison Co-founder, President, and Director, Stripe".
+        name = re.sub(r"\s+Co-?$", "", name).strip(" ,;:-")
+        return name
+
+    @classmethod
+    def _person_key(cls, name):
+        """Canonical key ignoring middle names/initials and case.
+
+        This treats "Mark A. L. Mason"/"Mark Mason", "Teri L. List"/
+        "Teri List", "John David Rainey"/"John D. Rainey" and
+        "Catherine MacGregor"/"Catherine Macgregor" as the same person.
+        """
+        cleaned = cls._clean_person_name(name).lower()
+        cleaned = re.sub(r"[^a-z\s'-]", " ", cleaned)
+        tokens = [token.strip("'-") for token in cleaned.split() if token.strip("'-")]
+        tokens = [t for t in tokens if t not in {"jr", "sr", "ii", "iii", "iv"}]
+        if len(tokens) >= 2:
+            return (tokens[0], tokens[-1])
+        return tuple(tokens)
+
+    @classmethod
+    def _existing_person_name(cls, people, name):
+        key = cls._person_key(name)
+        for existing_name in people:
+            if cls._person_key(existing_name) == key:
+                return existing_name
+        return None
+
+    @classmethod
+    def _set_director_role(cls, directors, name, role):
+        """Set a director role without downgrading a more specific one.
+
+        This prevents a generic CapEdge "Director" record from overwriting
+        "Board Chair" or "Lead Independent Director" learned from SEC filings,
+        and merges name variants instead of listing the same person twice.
+        """
+        name = cls._clean_person_name(name)
+        if not name or not role:
+            return
+        existing_name = cls._existing_person_name(directors, name)
+        if existing_name is None:
+            directors[name] = role
+            return
+        existing_role = directors[existing_name]
+        if cls.DIRECTOR_ROLE_RANK.get(role, 0) >= cls.DIRECTOR_ROLE_RANK.get(
+            existing_role, 0
+        ):
+            directors[existing_name] = role
+
     def parse_item_502_text(self, html: str) -> dict:
         soup = BeautifulSoup(html, "html.parser")
-        texts = soup.findAll(text=True)
+        texts = soup.find_all(string=True)
         visible_texts = filter(self.tag_visible, texts)
-        raw_text = u" ".join(re.sub(r"\s+", " ", t).strip() for t in visible_texts)
+        raw_text = " ".join(re.sub(r"\s+", " ", t).strip() for t in visible_texts)
         clean_text = re.sub(r"\s+", " ", raw_text).strip()
 
-        item_502_match = re.search(
-            r"(Item 5\.02.*?\.)(?=\s*SIGNATURES)", clean_text, re.IGNORECASE
-        )
+        item_502_match = re.search(r"\bItem\s+5\.02\b", clean_text, re.IGNORECASE)
 
         if not item_502_match:
-            return self.roster
+            return {
+                "executives": dict(self.roster.get("executives", {})),
+                "directors": dict(self.roster.get("directors", {})),
+            }
 
-        raw_text = item_502_match.group(1).strip()
+        raw_text = clean_text[item_502_match.start():]
+        end_match = re.search(
+            r"\b(?:SIGNATURES|Item\s+9\.01)\b", raw_text, re.IGNORECASE
+        )
+        if end_match:
+            raw_text = raw_text[:end_match.start()].strip()
 
         # Copy existing baseline roster
         executives = dict(self.roster.get("executives", {}))
         directors = dict(self.roster.get("directors", {}))
 
-        board_keywords = re.compile(
-            r"\b(chair|director|board|lead independent|cob)\b", re.IGNORECASE
-        )
         invalid_name_terms = {
             "departure", "officer", "item", "board", "form", "amendment",
             "original", "apple", "inc", "signatures", "company", "registrant"
@@ -108,35 +306,66 @@ class SECCorporateRosterParser:
         def is_valid_person_name(candidate: str) -> bool:
             if not candidate or len(candidate.split()) < 2:
                 return False
-            words = candidate.lower().split()
+            words = [word.strip(".,").lower() for word in candidate.split()]
             if any(term in words for term in invalid_name_terms):
                 return False
-            return bool(re.match(r"^[A-Z][a-z]+(?:\s+[A-Z][a-z]+)+$", candidate))
+            return bool(re.fullmatch(self.NAME_PATTERN, candidate))
 
         def assign_role_and_replace_predecessor(name: str, new_role: str, target_dict: dict):
-            """Removes any previous holder of a singleton role before assigning the new holder."""
+            """Assign a singleton role, handling the previous holder.
+
+            A previous board chair/lead director normally remains a director,
+            so downgrade that person instead of deleting them.  A previous
+            CEO/CFO/President is removed from the executive roster.
+            """
             if new_role in SINGLETON_ROLES:
                 predecessors = [person for person, role in target_dict.items() if role == new_role and person != name]
                 for prev_person in predecessors:
-                    del target_dict[prev_person]
-            target_dict[name] = new_role
+                    if target_dict is directors:
+                        target_dict[prev_person] = "Director"
+                    else:
+                        del target_dict[prev_person]
+            if target_dict is directors:
+                self._set_director_role(target_dict, name, new_role)
+            else:
+                target_dict[name] = new_role
 
         departure_pattern = re.compile(
-            r"\b([A-Z][a-z]+\s+[A-Z][a-z]+)\b[^.]*?"
-            r"(?i:transition\s+from|step\s+down\s+as|resigned\s+as|depart\s+from)\b[^.]*?"
-            r"(?i:role\s+as|as)\s+([A-Z][A-Za-z\s']+?)(?=\s*(?:(?i:to)|\.|,|(?i:effective)\b))"
+            rf"\b({self.NAME_PATTERN})\b[^.]*?"
+            r"(?i:transition\s+from|step(?:ped)?\s+down\s+as|resign(?:ed)?\s+as|"
+            r"retir(?:ed|ing)\s+as|depart\s+from|removed\s+as)\b[^.]*?"
+            r"(?i:role\s+as|as)\s+([A-Z][A-Za-z\s'/&-]+?)"
+            r"(?=\s*(?:(?i:to)|\.|,|(?i:effective)\b))"
         )
 
         for match in departure_pattern.finditer(raw_text):
             name = match.group(1).strip()
-            if is_valid_person_name(name) and name in executives:
-                del executives[name]
+            departed_title = match.group(2).strip()
+            if not is_valid_person_name(name):
+                continue
 
+            departed_board_role = self._board_role_from_title(departed_title)
+            departed_executive_role = self._executive_role_from_title(departed_title)
+
+            if departed_board_role in {"Board Chair", "Lead Independent Director"}:
+                if name in directors:
+                    directors[name] = "Director"
+            elif departed_board_role == "Director":
+                directors.pop(name, None)
+
+            if departed_executive_role:
+                executives.pop(name, None)
+
+        # Capture the whole combined title ("President and Chief Executive
+        # Officer", "Chair of the Board", "CEO and director") and classify
+        # its executive and board components separately below.
+        title_capture = r"([A-Z][A-Za-z\s'/&-]+?)"
+        title_end = r"(?=\s*(?:\.|,|(?i:effective)\b|(?i:on)\s+\d))"
         role_patterns = [
-            r"(?i:appointed)\s+([A-Z][a-z]+\s+[A-Z][a-z]+)\b[^.]*?(?i:as)\s+([A-Z][A-Za-z\s']+?)(?=\s*(?:(?i:of)|\.|,|(?i:and)\b|(?i:effective)\b))",
-            r"\b([A-Z][a-z]+\s+[A-Z][a-z]+)\b[^.]*?(?i:transition(?:ed|ing)?\s+from)\b[^.]*?(?i:to)\s+([A-Z][A-Za-z\s']+?)(?=\s*(?:(?i:of)|\.|,|(?i:effective)\b))",
-            r"\b([A-Z][a-z]+\s+[A-Z][a-z]+)\b[^.]*?(?i:serve)\s+(?i:as)\s+([A-Z][A-Za-z\s']+?)(?=\s*(?:(?i:of)|\.|,|(?i:effective)\b))",
-            r"\b([A-Z][a-z]+\s+[A-Z][a-z]+)\b[^.]*?(?i:become)\s+([A-Z][A-Za-z\s']+?)(?=\s*(?:(?i:of)|\.|,|(?i:on)\b|(?i:effective)\b))",
+            rf"(?i:appointed)\s+({self.NAME_PATTERN})\b[^.]*?(?i:as)\s+{title_capture}{title_end}",
+            rf"\b({self.NAME_PATTERN})\b[^.]*?(?i:transition(?:ed|ing)?\s+from)\b[^.]*?(?i:to)\s+{title_capture}{title_end}",
+            rf"\b({self.NAME_PATTERN})\b[^.]*?(?i:serve)\s+(?i:as)\s+{title_capture}{title_end}",
+            rf"\b({self.NAME_PATTERN})\b[^.]*?(?i:become)\s+{title_capture}{title_end}",
         ]
 
         for pattern in role_patterns:
@@ -145,34 +374,41 @@ class SECCorporateRosterParser:
                 raw_title = match.group(2).strip()
 
                 name = re.sub(r"^(and|is|disclose|filed|to)\s+", "", name, flags=re.IGNORECASE).strip()
-                raw_title = re.sub(r"\s+(?:of|and|a|the|effective).*$", "", raw_title, flags=re.IGNORECASE).strip()
+                raw_title = re.sub(
+                    r"\s+of\s+(?:the\s+)?(?:company|registrant)\b.*$",
+                    "",
+                    raw_title,
+                    flags=re.IGNORECASE,
+                ).strip()
 
                 if not is_valid_person_name(name):
                     continue
 
-                mapped_title = self.normalize_title(raw_title)
+                executive_role = self._executive_role_from_title(raw_title)
+                board_role = self._board_role_from_title(raw_title)
 
-                if not mapped_title:
+                if not executive_role and not board_role:
                     continue
 
-                if board_keywords.search(raw_title):
-                    if name in executives and mapped_title in ["Board Chair", "Lead Independent Director", "Director"]:
-                        del executives[name]
-
-                    assign_role_and_replace_predecessor(name, mapped_title, directors)
-                else:
-                    assign_role_and_replace_predecessor(name, mapped_title, executives)
+                # A person can be both an executive and a director/chair;
+                # do not delete one role merely because the other was found.
+                if executive_role:
+                    assign_role_and_replace_predecessor(
+                        name, executive_role, executives
+                    )
+                if board_role:
+                    assign_role_and_replace_predecessor(name, board_role, directors)
 
         if "member of the board" in raw_text.lower():
             for name in list(executives.keys()):
-                if name in raw_text and name not in directors:
-                    directors[name] = "Director"
+                if name in raw_text:
+                    self._set_director_role(directors, name, "Director")
 
         return {"executives": executives, "directors": directors}
 
     def fetch_cik_and_metadata(self):
         mapping_url = "https://www.sec.gov/files/company_tickers.json"
-        map_response = requests.get(mapping_url, headers=self.headers)
+        map_response = requests.get(mapping_url, headers=self.headers, timeout=30)
         
         if map_response.status_code != 200:
             raise Exception(f"Failed to pull ticker map. SEC code: {map_response.status_code}")
@@ -190,7 +426,7 @@ class SECCorporateRosterParser:
             raise Exception(f"Ticker '{self.ticker}' not found in SEC database.")
 
         submissions_url = f"https://data.sec.gov/submissions/CIK{self.cik}.json"
-        sub_response = requests.get(submissions_url, headers=self.headers)
+        sub_response = requests.get(submissions_url, headers=self.headers, timeout=30)
         
         if sub_response.status_code != 200:
             raise Exception(f"Failed to pull submission data for CIK {self.cik}")
@@ -233,13 +469,13 @@ class SECCorporateRosterParser:
             primary_document = f"{accession_number}.txt"
         
         submission_url = f"https://www.sec.gov/Archives/edgar/data/{unpadded_cik}/{stripped_accession}/{primary_document}"
-        print(f"Downloading {submission_url} ...")
+        self._log("info", f"Downloading {submission_url} ...")
         
-        response = requests.get(submission_url, headers=self.headers)
+        response = requests.get(submission_url, headers=self.headers, timeout=30)
         if response.status_code == 200:
             return response.text
         else:
-            print(f"Warning: unable to fetch document {accession_number}. Code: {response.status_code}")
+            self._log("warning", f"Warning: unable to fetch document {accession_number}. Code: {response.status_code}")
             return None
 
     def normalize_title(self, raw_title: str) -> str | None:
@@ -248,11 +484,8 @@ class SECCorporateRosterParser:
 
         for pattern, mapped_title in self.TITLE_MAP.items():
             if re.search(pattern, raw_title, re.IGNORECASE):
-                secondary_pattern = re.compile(r'^CEO\s+(?!and\b)[^/]+$')
-
-                if secondary_pattern.match(raw_title) and raw_title.startswith("CEO "):
-                    mapped_title = raw_title.split(" ", 1)[0] + " (" + raw_title.split(" ", 1)[1] + ")"
-
+                if mapped_title == "CEO":
+                    return self._executive_role_from_title(raw_title)
                 return mapped_title
 
         return None
@@ -270,13 +503,20 @@ class SECCorporateRosterParser:
         )
         
         if target_row:
-            print(f"Found executive compensation table for {self.ticker}")
+            self._log("info", f"Found executive compensation table for {self.ticker}")
 
             following_trs = target_row.find_next_siblings("tr")
-            print(f"The executive compensation table count: {len(following_trs)}")
+            self._log("info", f"The executive compensation table count: {len(following_trs)}")
 
             for tr in following_trs:
                 company_officer_text = tr.get_text()
+                if re.search(
+                    r"\b(?:director compensation|pay versus performance|"
+                    r"security ownership|audit committee report)\b",
+                    company_officer_text,
+                    re.IGNORECASE,
+                ):
+                    break
                 clean_text = os.linesep.join([s for s in company_officer_text.splitlines() if s])
                 name = clean_text.partition('\n')[0]
                 title = clean_text.partition('\n')[2]
@@ -289,27 +529,41 @@ class SECCorporateRosterParser:
                         title = re.split(r'\s{3}', name)[1]
                         name = re.split(r'\s{3}', name)[0]
 
-                mapped_title = self.normalize_title(title)
+                mapped_title = self._executive_role_from_title(title)
 
                 if name and mapped_title:
-                    name = name.replace('\xa0', ' ')
-                    if mapped_title in ["CEO", "CFO", "President / COO"] or mapped_title.startswith("CEO"):
-                        response["executives"][name] = mapped_title
+                    name = self._clean_person_name(name)
+                    if self._existing_person_name(response["executives"], name):
+                        continue
+                    if (
+                        mapped_title in {"CEO", "CFO", "President / COO"}
+                        and mapped_title in response["executives"].values()
+                    ):
+                        continue
+                    response["executives"][name] = mapped_title
 
         if len(response["executives"]) > 0:
-            print(f"The executives thus far: {str(response['executives'])}")
+            self._log("info", f"The executives thus far: {str(response['executives'])}")
 
         target_row = soup.find(
                 lambda tag: tag.name == "tr" and "Occupation" in tag.get_text()
         )
 
         if target_row:
-            print(f"Found board nominees table for {self.ticker}")
+            self._log("info", f"Found board nominees table for {self.ticker}")
             following_trs = target_row.find_next_siblings("tr")
-            print(f"The board nominees table count: {len(following_trs)}")
+            self._log("info", f"The board nominees table count: {len(following_trs)}")
 
             for tr in following_trs:
                 director_text = tr.get_text()
+                if re.search(
+                    r"\b(?:director compensation|executive compensation|"
+                    r"pay versus performance|security ownership|"
+                    r"audit committee report|proposal\s+[2-9]\b)",
+                    director_text,
+                    re.IGNORECASE,
+                ):
+                    break
 
                 if len(director_text.splitlines()) <= 1:
                     continue
@@ -329,10 +583,11 @@ class SECCorporateRosterParser:
                         name, title = self.split_merged_name_and_title(name)
 
                 if title:
-                    new_title = title.splitlines()[0]
+                    title_lines = [line.strip() for line in title.splitlines() if line.strip()]
+                    new_title = title_lines[0] if title_lines else ""
 
-                    if new_title[-1] == ",":
-                        new_title = new_title.rstrip(",") + " " + title.splitlines()[1]
+                    if new_title.endswith(",") and len(title_lines) > 1:
+                        new_title = new_title.rstrip(",") + " " + title_lines[1]
 
                     title = new_title
                 else:
@@ -341,28 +596,43 @@ class SECCorporateRosterParser:
                 if title == "":
                     continue
 
-                updated_title = self.normalize_title(title)
-                sanitised_company_name = re.escape(self.company_name)
-                pattern = rf"\b(?:chairman|chairwoman|chair|cob)\b.*?\b{sanitised_company_name}"
-                regex = re.compile(pattern, re.IGNORECASE)
+                # The Occupation column often gives an external job.  Only
+                # treat a chair title as this company's board chair when it
+                # explicitly says board chair/chair of the board, or names
+                # this company; "Chairman, Some Other Company" is not enough.
+                board_role = self._board_role_from_title(title)
+                explicit_board_role = bool(re.search(
+                    r"\b(?:board chair|chair(?:man|woman|person)? of (?:the )?board|"
+                    r"lead independent director|lead director)\b",
+                    title,
+                    re.IGNORECASE,
+                ))
+                chair_of_this_company = False
+                core_name = self._company_core_name()
+                if core_name:
+                    chair_of_this_company = bool(re.search(
+                        rf"\b(?:chairman|chairwoman|chairperson|chair|cob)\b.*?"
+                        rf"\b{re.escape(core_name)}\b",
+                        title,
+                        re.IGNORECASE,
+                    ))
 
-                if updated_title in ["CEO", "Board Chair"] and regex.search(title.lower()) and "former chair" not in title.lower():
-                    title = "Board Chair"
+                if board_role in {"Board Chair", "Lead Independent Director"} and (
+                    explicit_board_role or chair_of_this_company
+                ):
+                    role = board_role
                 else:
-                    title = updated_title
+                    role = "Director"
 
-                if not re.compile(r"[a-zA-Z]").search(name):
+                if not re.search(r"[a-zA-Z]", name or ""):
                     name = None
 
-                if title not in ["Board Chair", "Lead Independent Director"]:
-                    title = "Director"
-
-                if name and title:
-                    name = name.rstrip(" ")
-                    response["directors"][name] = title
+                if name and role:
+                    name = self._clean_person_name(name)
+                    self._set_director_role(response["directors"], name, role)
 
         if len(response["directors"]) > 0:
-            print(f"The directors thus far: {str(response['directors'])}")
+            self._log("info", f"The directors thus far: {str(response['directors'])}")
 
         return response
 
@@ -381,9 +651,47 @@ class SECCorporateRosterParser:
 
         return (clean_str, "")
 
+    @staticmethod
+    def _extract_capedge_table_json(html_content):
+        """Extract currentTableDefaultData without a fragile nested-brace regex."""
+        marker = '"currentTableDefaultData"'
+        marker_index = html_content.find(marker)
+        if marker_index != -1:
+            brace_index = html_content.find("{", marker_index + len(marker))
+            if brace_index != -1:
+                try:
+                    data_json, _ = json.JSONDecoder().raw_decode(
+                        html_content[brace_index:]
+                    )
+                    if isinstance(data_json, dict):
+                        return data_json
+                except json.JSONDecodeError:
+                    pass
+
+        match = re.search(
+            r'"currentTableDefaultData"\s*:\s*(\{.*?\})\s*,\s*"trendsChartsDefaultData"',
+            html_content,
+        )
+        if match:
+            try:
+                return json.loads(match.group(1))
+            except json.JSONDecodeError:
+                return None
+        return None
+
     def fetch_and_parse_capedge(self, url: str, cookie_val: str):
+        """Merge CapEdge insider records into the existing roster.
+
+        CapEdge is useful for discovering insiders, but its role field may
+        say only "Director" for someone who is actually board chair.  It is
+        therefore treated as gap-filling data: it can add people and upgrade
+        a generic director role, but it must not downgrade a more specific
+        role already learned from SEC filings, nor replace a known CEO/CFO/
+        President with a different CapEdge record.
+        """
         from playwright.sync_api import sync_playwright
 
+        cookie_val = cookie_val or ""
         if "=" in cookie_val:
             parts = cookie_val.split("=", 1)
             cookie_name = parts[0].strip()
@@ -392,86 +700,93 @@ class SECCorporateRosterParser:
             cookie_name = "__Secure-next-auth.session-token"
             cookie_value = cookie_val.strip()
 
-        with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
-            context = browser.new_context(
-                user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36"
+        html_content = None
+        try:
+            with sync_playwright() as p:
+                browser = p.chromium.launch(headless=True)
+                try:
+                    context = browser.new_context(
+                        user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36"
+                    )
+
+                    if cookie_value:
+                        context.add_cookies([{
+                            "name": cookie_name,
+                            "value": cookie_value,
+                            "domain": "capedge.com",
+                            "path": "/",
+                            "secure": True,
+                            "httpOnly": True
+                        }])
+
+                    page = context.new_page()
+                    self._log("info", "[Playwright] Connecting to %s...", url)
+                    page.goto(url, wait_until="networkidle", timeout=30000)
+                    page.wait_for_timeout(2000)
+                    html_content = page.content()
+                finally:
+                    browser.close()
+        except Exception as e:
+            # Do not terminate the IRC bot because CapEdge was unavailable.
+            self._log("error", "Error navigating with Playwright: %s", e)
+            return (
+                dict(self.roster.get("executives", {})),
+                dict(self.roster.get("directors", {})),
+                [],
             )
 
-            context.add_cookies([{
-                "name": cookie_name,
-                "value": cookie_value,
-                "domain": "capedge.com",
-                "path": "/",
-                "secure": True,
-                "httpOnly": True
-            }])
-
-            page = context.new_page()
-
-            try:
-                print(f"[Playwright] Connecting to {url}...")
-                page.goto(url, wait_until="networkidle", timeout=30000)
-                page.wait_for_timeout(2000)
-            except Exception as e:
-                print(f"Error navigating with Playwright: {e}", file=sys.stderr)
-                browser.close()
-                sys.exit(1)
-
-            html_content = page.content()
-            browser.close()
-
-        executives = {}
-        directors = {}
+        executives = dict(self.roster.get("executives", {}))
+        directors = dict(self.roster.get("directors", {}))
+        # If the proxy supplied a plausible full board roster, CapEdge must
+        # not add extra directors: its insider list can contain former
+        # directors and name variants (e.g. MSFT: John Wendell Thompson,
+        # Carlos A. Rodriguez, Reid Hoffman, Mark Mason/Teri List
+        # duplicates).  It may still upgrade an existing director to Board
+        # Chair.  But if proxy board parsing failed or was partial -- NVDA
+        # can end up with only Harvey C. Jones from an 8-K -- CapEdge must
+        # be allowed to supply the rest of the board.
+        sec_board_is_complete = self._proxy_director_count >= 5
         all_records = []
 
         def process_capedge_entry(name, raw_title):
-            title_lower = raw_title.lower()
-            mapped = self.normalize_title(raw_title)
+            name = self._clean_person_name(name)
+            raw_title = " ".join(str(raw_title or "").replace("\xa0", " ").split())
+            if not name:
+                return
 
-            if "director" in title_lower or mapped in ["Board Chair", "Lead Independent Director"]:
-                directors[name] = mapped if mapped in ["Board Chair", "Lead Independent Director"] else "Director"
+            all_records.append({"name": name, "title": raw_title})
 
-            if mapped and (mapped in ["CEO", "CFO", "President / COO"] or mapped.startswith("CEO (")):
-                executives[name] = mapped
+            board_role = self._board_role_from_title(raw_title)
+            if board_role and (
+                not sec_board_is_complete
+                or self._existing_person_name(directors, name)
+            ):
+                self._set_director_role(directors, name, board_role)
 
-        match = re.search(
-            r'"currentTableDefaultData"\s*:\s*(\{.*?\})\s*,\s*"trendsChartsDefaultData"',
-            html_content
-        )
+            executive_role = self._executive_role_from_title(raw_title)
+            if executive_role and not self._existing_person_name(executives, name):
+                # Gap-fill only: do not let CapEdge replace a singleton
+                # executive already established from SEC filings.
+                if executive_role not in executives.values():
+                    executives[name] = executive_role
 
-        if match:
-            try:
-                data_json = json.loads(match.group(1))
-                for item in data_json.get("data", []):
-                    owner = item.get("owner", {})
-                    name = owner.get("name")
-                    title = owner.get("title", "").strip()
+        data_json = self._extract_capedge_table_json(html_content or "")
+        if data_json:
+            for item in data_json.get("data", []) or []:
+                owner = item.get("owner", {}) or {}
+                process_capedge_entry(owner.get("name"), owner.get("title"))
+        else:
+            soup = BeautifulSoup(html_content or "", "html.parser")
+            table = soup.find("table", {"data-test": "insider-current:DataTable"})
 
-                    if not name:
-                        continue
-
-                    all_records.append({"name": name, "title": title})
-                    process_capedge_entry(name, title)
-
-                self.roster["executives"] = executives
-                self.roster["directors"] = directors
-                return executives, directors, all_records
-            except json.JSONDecodeError:
-                pass
-
-        soup = BeautifulSoup(html_content, "html.parser")
-        table = soup.find("table", {"data-test": "insider-current:DataTable"})
-
-        if table and table.find("tbody"):
-            for row in table.find("tbody").find_all("tr"):
-                cols = row.find_all("td")
-                if len(cols) >= 2:
-                    name = cols[0].get_text(strip=True)
-                    title = cols[1].get_text(strip=True)
-
-                    all_records.append({"name": name, "title": title})
-                    process_capedge_entry(name, title)
+            if table and table.find("tbody"):
+                for row in table.find("tbody").find_all("tr"):
+                    cols = row.find_all("td")
+                    if len(cols) >= 2:
+                        process_capedge_entry(
+                            cols[0].get_text(strip=True),
+                            cols[1].get_text(strip=True),
+                        )
 
         self.roster["executives"] = executives
         self.roster["directors"] = directors
@@ -498,9 +813,9 @@ class SECCorporateRosterParser:
                         if cik:
                             return f"https://capedge.com/company/{str(int(cik))}/insider-holdings"
         except Exception as e:
-            print(f"Error resolving ticker via CapEdge API: {e}", file=sys.stderr)
+            self._log("error", f"Error resolving ticker via CapEdge API: {e}")
 
-        print(f"Warning: Could not dynamically resolve '{identifier}' via API. Falling back to direct formatting.", file=sys.stderr)
+        self._log("warning", f"Warning: Could not dynamically resolve '{identifier}' via API. Falling back to direct formatting.")
         return f"https://capedge.com/company/{clean_id}/insider-holdings"
 
     def parse_proxy_baseline_text(self, proxy_html_text):
@@ -509,9 +824,10 @@ class SECCorporateRosterParser:
         self.roster["company"] = extracted_data.get("company", self.company_name or "Unknown")
         self.roster["executives"] = extracted_data.get("executives", {})
         self.roster["directors"] = extracted_data.get("directors", {})
+        self._proxy_director_count = len(self.roster["directors"])
 
     def apply_8k_delta_changes(self, html_update_text):
-        print(f"[{self.ticker}] Submitting 8-K text delta payload...")
+        self._log("info", f"[{self.ticker}] Submitting 8-K text delta payload...")
 
         try:
             updated_data = self.parse_item_502_text(html_update_text)
@@ -519,40 +835,54 @@ class SECCorporateRosterParser:
             self.roster["executives"] = updated_data.get("executives", self.roster["executives"])
             self.roster["directors"] = updated_data.get("directors", self.roster["directors"])
             
-            print(f"[{self.ticker}] 8-K delta state updates applied successfully.")
+            self._log("info", f"[{self.ticker}] 8-K delta state updates applied successfully.")
             
         except Exception as e:
-            print(f"Warning: Failed to process 8-K update delta: {str(e)}")
+            self._log("warning", f"Warning: Failed to process 8-K update delta: {str(e)}")
 
     def run_pipeline(self):
-        print(f"Starting tracking pipeline for {self.ticker}...")
+        self._log("info", f"Starting tracking pipeline for {self.ticker}...")
         self.fetch_cik_and_metadata()
         targets = self.find_target_filings()
 
-        if len(targets) > 0:
-            print(f"Found filings for {self.ticker}")
-        
-        if not targets["proxy"]:
-            print("Could not isolate a baseline Proxy filing (DEF 14A).")
-            return self.roster
-            
-        print(f"Fetching baseline proxy document: {targets['proxy']['accession']}")
-        proxy_submission_html = self.download_submission(targets['proxy'])
+        if targets["proxy"]:
+            self._log("info",
+                f"Fetching baseline proxy document: {targets['proxy']['accession']}"
+            )
+            proxy_submission_html = self.download_submission(targets["proxy"])
 
-        if proxy_submission_html and len(proxy_submission_html) > 0:
-            print(f"Found SEC DEF 14A filing for {self.ticker}")
-            self.parse_proxy_baseline_text(proxy_submission_html)
-        
-        print(f"Evaluating {len(targets['updates'])} mid-year 8-K amendments...")
+            if proxy_submission_html:
+                self._log("info", f"Found SEC DEF 14A filing for {self.ticker}")
+                self.parse_proxy_baseline_text(proxy_submission_html)
+        else:
+            self._log("warning",
+                "Could not isolate a baseline Proxy filing (DEF 14A); "
+                "continuing with 8-K/CapEdge data."
+            )
+
+        self._log("info",
+            f"Evaluating {len(targets['updates'])} mid-year 8-K amendments..."
+        )
+        # find_target_filings() collects newest first; apply oldest first so
+        # later Item 5.02 changes win.
         for update in reversed(targets["updates"]):
-            print(f" -> Downloading amendment {update['accession']}...")
+            self._log("info", f" -> Downloading amendment {update['accession']}...")
             update_text = self.download_submission(update)
             if update_text:
                 self.apply_8k_delta_changes(update_text)
 
-        if not dict(self.roster.get("executives", {})) and not dict(self.roster.get("directors", {})):
-            capedge_insider_url = self.get_capedge_insider_url(self.cik)
-            self.fetch_and_parse_capedge(capedge_insider_url, self.capedge_session_token)
+        # CapEdge fills gaps in the SEC-derived roster.  Because
+        # fetch_and_parse_capedge() merges by role specificity, a CapEdge
+        # "Director" record cannot downgrade a board chair learned from an
+        # 8-K (for example, Harvey C. Jones at NVIDIA).
+        if self.capedge_session_token:
+            try:
+                capedge_insider_url = self.get_capedge_insider_url(self.cik)
+                self.fetch_and_parse_capedge(
+                    capedge_insider_url, self.capedge_session_token
+                )
+            except Exception as e:
+                self._log("warning", "CapEdge gap-fill failed: %s", e)
 
-        print("Pipeline Complete!\n")
+        self._log("info", "Pipeline Complete!")
         return self.roster

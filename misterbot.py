@@ -1171,6 +1171,10 @@ class IRCBot(irc.client.SimpleIRCClient):
         if re.match("^\$", ticker):
             ticker = re.sub(r"^\$", "", ticker)
 
+        if ticker == ".mgmt":
+            connection.privmsg(channel, "Please enter a ticker.")
+            return
+
         sec_corporate_roster_parser = SECCorporateRosterParser(ticker=ticker, user_agent_email=self.owner_email, capedge_session_token=self.capedge_session_token)
         final_roster = sec_corporate_roster_parser.run_pipeline()
         execs = []
