@@ -760,6 +760,34 @@ class SECCorporateRosterParser:
                         response["directors"], name, board_role or "Director"
                     )
 
+        # Name / Titles in YYYY tables (e.g. Rocket Companies).
+        for header in soup.find_all("tr"):
+            header_cells = [
+                c.get_text(" ", strip=True).replace("\xa0", " ")
+                for c in header.find_all(["td", "th"], recursive=False)
+            ]
+            header_cells = [c for c in header_cells if c]
+            if len(header_cells) < 2 or header_cells[0] != "Name" or not header_cells[1].startswith("Titles"):
+                continue
+            for tr in header.find_next_siblings("tr"):
+                cells = [
+                    c.get_text(" ", strip=True).replace("\xa0", " ").replace("\u200b", "")
+                    for c in tr.find_all(["td", "th"], recursive=False)
+                ]
+                cells = [c for c in cells if c]
+                if len(cells) < 2:
+                    break
+                name = self._clean_person_name(re.sub(r"\s*\(\d+\)", "", cells[0]))
+                executive_role = self._executive_role_from_title(cells[1])
+                if executive_role and not self._existing_person_name(
+                    response["executives"], name
+                ):
+                    if executive_role not in response["executives"].values() or executive_role.startswith("CEO ("):
+                        response["executives"][name] = executive_role
+                board_role = self._board_role_from_title(cells[1])
+                if board_role in {"Board Chair", "Lead Independent Director"}:
+                    self._set_director_role(response["directors"], name, board_role)
+
         # Last resort for board chair: signature/letter rows such as
         # "John L. Hennessy Chair of the Board of Directors" or a nominee
         # row "John L. Hennessy (Chair) Former President ...".
@@ -768,7 +796,7 @@ class SECCorporateRosterParser:
                 text = tr.get_text(" ", strip=True).replace("\xa0", " ")
                 match = re.search(
                     r"([A-Z][A-Za-z'’.-]+(?:\s+(?:[A-Z]\.\s*)?[A-Z][A-Za-z'’.-]+){1,3})"
-                    r"\s+(?:\(Chair\)|Chair of the Board)\b",
+                    r"\s+(?:\(Chair\)|(?:Founder and )?Chairman of the Board|Chair of the Board)\b",
                     text,
                 )
                 if match:
