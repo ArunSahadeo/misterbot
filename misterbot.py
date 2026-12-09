@@ -1204,7 +1204,7 @@ class IRCBot(irc.client.SimpleIRCClient):
                 extracted_uris = self.extract_http_method_uris(source_code, using_yf)
 
                 if len(extracted_uris) > 0:
-                    message = f"The following URIs are invoked: {''.join(extracted_uris)}"
+                    message = f"The following URIs are invoked: {', '.join(extracted_uris)}"
                 elif using_yf:
                     message = f"The requested command is using the Yahoo Finance API."
                 else:
