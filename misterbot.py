@@ -14,7 +14,7 @@ from user_agent import generate_user_agent
 import tempfile
 import os
 import time
-from urllib.parse import urlparse, quote, quote_plus
+from urllib.parse import urlparse, quote, quote_plus, urljoin
 import yfinance as yf
 from multiprocessing import Process, Queue
 from playwright.sync_api import sync_playwright, TimeoutError
@@ -1916,6 +1916,109 @@ class IRCBot(irc.client.SimpleIRCClient):
                     message = f"Unable to extract base rates. Please try again later."
 
         connection.privmsg(channel, message)
+
+        rates_meeting_calendar_urls = [
+            "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm",
+            "https://www.bankofengland.co.uk/monetary-policy/upcoming-mpc-dates",
+            "https://www.ecb.europa.eu/press/govcdec/mopo/"
+        ]
+
+        # FOMC, MPC, Governing Council
+
+        for url in rates_meeting_calendar_urls:
+            if "federalreserve.gov" in url:
+                committee = "FOMC"
+                bank = "Federal Reserve"
+            elif "bankofengland.co.uk" in url:
+                committee = "MPC"
+                bank = "Bank of England"
+            else:
+                committee = "Governing Council"
+                bank = "European Central Bank"
+
+            message = f"{committee}: "
+            response = requests.get(url, headers=headers, timeout=10)
+
+            if response.status_code == 200:
+                html_content = response.text
+
+                # Federal Reserve
+                if committee == "FOMC":
+                    soup = BeautifulSoup(html_content, "html.parser")
+                    latest_meeting_link = soup.select_one("div#article > :nth-child(1 of div.panel.panel-default) :nth-last-child(1 of .row.fomc-meeting) > :nth-child(3 of div) > :nth-child(2 of a)")
+                    link = latest_meeting_link.get("href") if latest_meeting_link else None
+
+                    if link:
+                        if link[:1] == "/":
+                            link = urljoin(url, link)
+
+                        decision = self.extract_rates_meeting_decision(link, headers, bank)
+                        message += f"{decision}."
+                    else:
+                        message += "Could not extract the minutes for the latest rates meeting."
+                # Bank of England
+                elif committee == "MPC":
+                    soup = BeautifulSoup(html_content, "html.parser")
+                    latest_meeting_link = soup.select_one("main#main-content > :nth-child(1 of section.page-section) table > tbody > :nth-last-child(1 of tr) a")
+                    link = latest_meeting_link.get("href") if latest_meeting_link else None
+
+                    if link:
+                        if link[:1] == "/":
+                            link = urljoin(url, link)
+
+                        decision = self.extract_rates_meeting_decision(link, headers, bank)
+                        message += f"{decision}."
+                    else:
+                        message += "Could not extract the minutes for the latest rates meeting."
+                # European Central Bank
+                else:
+                    soup = BeautifulSoup(html_content, "html.parser")
+                    first_snippet = soup.find("dl", id="lazyload-container")["data-snippets"].split(",")[0]
+                    snippet_url = f"{url}/{first_snippet.lstrip('../')}"
+                    r = requests.get(snippet_url, headers=headers, timeout=15)
+                    snippet_soup = BeautifulSoup(r.text, "html.parser")
+                    dt = snippet_soup.find("dt")
+                    dd = snippet_soup.find("dd")
+                    link = dd.select_one(".title a")
+                    link = link.get("href") if link else None
+
+                    if link:
+                        if link[:1] == "/":
+                            link = urljoin(url, link)
+
+                        decision = self.extract_rates_meeting_decision(link, headers, bank)
+                        message += f"{decision}."
+                    else:
+                        message += "Could not extract the minutes for the latest rates meeting."
+
+            else:
+                message += "Could not fetch the rates meeting calendar."
+
+            connection.privmsg(channel, message)
+
+    def extract_rates_meeting_decision(self, url, headers, bank):
+        response = requests.get(url, headers=headers, timeout=10)
+        message = ""
+
+        if response.status_code == 200:
+            html_content = response.text
+            soup = BeautifulSoup(html_content, "html.parser")
+
+            if bank == "Federal Reserve":
+                decision = soup.select_one("div#article > :nth-child(3) > :nth-child(2 of p)")
+                message = decision.get_text()
+            elif bank == "Bank of England":
+                decision = soup.select_one("h2")
+                message = decision.get_text()
+            elif bank == "European Central Bank":
+                decision = soup.select_one("main > .section > :nth-child(2 of p)")
+                decision = decision.get_text()
+                decision = decision.split(". ")[0] + "."
+                message = decision
+        else:
+            message = f"Unable to return decision for latest rates meeting due to {request.status_code} error code."
+
+        return message
 
     def fetch_latest_reports(self, connection, sender, message, channel):
         """Handle .reports command."""
