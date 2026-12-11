@@ -2008,7 +2008,7 @@ class IRCBot(irc.client.SimpleIRCClient):
                 decision = soup.select_one("div#article > :nth-child(3) > :nth-child(2 of p)")
                 message = decision.get_text()
             elif bank == "Bank of England":
-                decision = soup.select_one("h2")
+                decision = soup.select_one("h2:not(.cookie-title)")
                 message = decision.get_text()
             elif bank == "European Central Bank":
                 decision = soup.select_one("main > .section > :nth-child(2 of p)")
