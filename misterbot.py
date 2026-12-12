@@ -126,6 +126,12 @@ class IRCBot(irc.client.SimpleIRCClient):
         self.owner_email = config['owner_email']
         self.capedge_session_token = config['keys']['capedge_session_token']
 
+        self.segment_mappings = {
+            "ai": ["software—infrastructure", "software—application", "information-technology-services", "semiconductors", "internet-content-information", "credit-services"],
+            "semis": ["semiconductors", "semiconductor-equipment-materials"],
+            "cloud": ["software—infrastructure"]
+        }
+
         self._channel = None
         self._target_user = None
         self.current_command = None
@@ -137,6 +143,7 @@ class IRCBot(irc.client.SimpleIRCClient):
             '!seen': self.handle_last_seen,
             '!quote': self.handle_stock_quote,
             '.q': self.handle_stock_quote,
+            '.pureplays': self.fetch_pure_play_stocks,
             '.holdings': self.fetch_top_holdings,
             '.stmts': self.fetch_three_statements,
             '.ministers': self.fetch_finance_ministers,
@@ -1473,6 +1480,428 @@ class IRCBot(irc.client.SimpleIRCClient):
 
         for news_item in news_items:
             connection.privmsg(channel, f"{news_item['link'].strip()} ({news_item['title'].strip()})")
+
+    def fetch_pure_play_stocks(self, connection, sender, message, channel):
+        """Handle .pureplays command."""
+
+        segment = re.sub(r"^.pureplays ", "", message)
+        segment = re.sub(r"^.pureplays", "", segment)
+        segment = segment.strip()
+        valid_segments = ", ".join(sorted(self.segment_mappings.keys()))
+
+        if len(segment) < 1:
+            connection.privmsg(channel, "Please enter a segment.")
+            connection.privmsg(channel, f"Valid segments are: {valid_segments}.")
+            return
+
+        try:
+            industries = self.segment_mappings[segment]
+        except KeyError as e:
+            connection.privmsg(channel, f"{segment} is not a valid segment.")
+            connection.privmsg(channel, f"Valid segments are: {valid_segments}.")
+            return
+
+        # ------------------------------------------------------------------
+        # Pure-play filtering.
+        #
+        # The industries mapped to a segment are only a candidate pool: e.g.
+        # "ai" pulls in software, IT services, semiconductors, internet and
+        # credit-services companies, most of which are not AI pure plays.
+        # Each candidate is therefore scored against its Yahoo Finance
+        # longBusinessSummary.  A company is kept only if:
+        #
+        #   * segment terms are prominent, especially in the opening of the
+        #     summary, where Yahoo describes the company's main business; and
+        #   * the opening does not describe a different primary business
+        #     (cybersecurity, payments, CRM, consulting, social media, ...)
+        #     or a diversified portfolio of unrelated businesses.
+        #
+        # This is a heuristic, not a revenue-segment audit: Yahoo summaries
+        # do not give a reliable segment revenue split for every company.
+        # ------------------------------------------------------------------
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+
+        segment_key = segment.strip().lower()
+        pure_play_profiles = {
+            "ai": {
+                "min_score": 7,
+                "strong": [
+                    r"artificial intelligence",
+                    r"data and artificial intelligence",
+                    r"artificial intelligence platform",
+                    r"generative ai",
+                    r"\bai infrastructure\b",
+                    r"\bai platform\b",
+                    r"\bai solutions\b",
+                    r"\bai models?\b",
+                    r"\bai company\b",
+                    r"\bai factory\b",
+                    r"\bai industry\b",
+                    r"\bai cloud\b",
+                    r"gpu clusters?",
+                    r"accelerated compute",
+                    r"machine learning",
+                    r"large language model",
+                    r"\bagentic\b",
+                    r"\bai accelerators?\b",
+                    r"\bai compute\b",
+                    r"\bai agents?\b",
+                    r"ai-powered",
+                    r"intelligence-powered",
+                    r"ai-driven",
+                    r"ai-enabled",
+                ],
+                # A different primary business in the opening description.
+                "veto": [
+                    r"cybersecurity",
+                    r"cloud security",
+                    r"identity partner",
+                    r"customer relationship management",
+                    r"digital media segment",
+                    r"consulting and managed services",
+                    r"professional services company",
+                    r"business process management",
+                    r"customer experience",
+                    r"payments? (?:technology|processing|company)",
+                    r"social commerce",
+                    r"web browsers",
+                    r"travel and expense",
+                    r"business communication",
+                    r"marketing automation",
+                    r"b2c crm|combines marketing",
+                    r"human capital",
+                    r"payroll",
+                    r"commerce technology",
+                    r"audio streaming",
+                    r"semiconductor company",
+                    r"operates as a semiconductor",
+                    r"lending platform",
+                    r"animation streaming",
+                    r"research and advisory",
+                    r"outsourced digital services",
+                    r"technology services in",
+                    r"information technology services",
+                    r"integrated solutions and services",
+                    r"various products and platforms",
+                    r"connect and share",
+                    r"digital workflows",
+                    r"software supply chain",
+                    r"cloud-based data platform",
+                    r"hyperconverged infrastructure",
+                    r"services and solutions for government",
+                    r"digital asset mining",
+                    r"computational, ai-driven software",
+                    r"research and development company focuses on wireless",
+                    r"video communications",
+                    r"data security",
+                    r"vulnerability management",
+                    r"silicon timing",
+                    r"technical, engineering, and mission",
+                    r"observability",
+                    r"electronic signature",
+                    r"low-code",
+                    r"data protection solutions",
+                ],
+            },
+            "cloud": {
+                "min_score": 7,
+                "strong": [
+                    r"cloud services provider",
+                    r"cloud infrastructure",
+                    r"cloud platform",
+                    r"cloud computing",
+                    r"cloud-based .*platform",
+                    r"multi-cloud",
+                    r"multicloud",
+                    r"hybrid cloud",
+                    r"infrastructure-as-a-service",
+                    r"platform-as-a-service",
+                    r"cloud storage",
+                    r"cloud database",
+                    r"database-as-a-service",
+                    r"cloud security company",
+                    r"cloud-delivered",
+                    r"cloud native",
+                    r"cloud-native",
+                    r"cloud content management",
+                    r"\bcloud\b",
+                ],
+                "veto": [
+                    r"portfolio of technology solutions",
+                    r"enterprise information technology frameworks",
+                    r"commerce and financial",
+                    r"domain name registry",
+                    r"websites \+ marketing",
+                    r"e-commerce enabled",
+                    r"customer engagement platform",
+                    r"payment",
+                    r"point-of-sale|restaurant",
+                    r"identity partner",
+                    r"identity security",
+                    r"cybersecurity",
+                    r"network security",
+                    r"it security",
+                    r"cyber exposure",
+                    r"vulnerability management",
+                    r"software development lifecycle",
+                    r"robotic process automation",
+                    r"communications, entertainment",
+                    r"digital asset",
+                    r"bitcoin",
+                    r"electronic design automation",
+                    r"semiconductor",
+                    r"data security solutions",
+                    r"marketing automation|consumer intelligence",
+                    r"content collaboration platform",
+                ],
+            },
+            "semis": {
+                "min_score": 6,
+                "strong": [
+                    r"semiconductor",
+                    r"integrated circuits?",
+                    r"\bsilicon\b",
+                    r"wafer",
+                    r"fabless",
+                    r"foundry",
+                    r"photomask",
+                    r"\bchips?\b",
+                    r"system-on-a-chip",
+                    r"field programmable",
+                    r"memory and storage products",
+                    r"\bgpus?\b",
+                    r"graphics processing",
+                    r"accelerated computing",
+                    r"spintronic",
+                    r"radio frequency",
+                    r"connectivity solutions",
+                ],
+                # In a semiconductor industry, but not a semiconductor
+                # pure play (lasers, infrastructure software, robotics...).
+                "veto": [
+                    r"fiber lasers",
+                    r"infrastructure software",
+                    r"bitcoin",
+                    r"digital asset",
+                    r"robotics segment|robotics products",
+                    r"auto/electric vehicle",
+                ],
+            },
+        }
+        profile = pure_play_profiles.get(
+            segment_key,
+            {
+                "min_score": 7,
+                "strong": [re.escape(segment_key.replace("-", " "))],
+                "veto": [],
+            },
+        )
+
+        def pure_play_score(summary, candidate_industries):
+            """Return (score, veto_hits) for one longBusinessSummary."""
+            text = " ".join(str(summary or "").lower().split())
+            if not text:
+                return 0, ["no longBusinessSummary"]
+
+            # Yahoo puts the main business first; terms buried later are
+            # usually a feature, a customer industry or a side segment.
+            opening = text[:450]
+            score = 0
+            for pattern in profile["strong"]:
+                whole_hits = len(re.findall(pattern, text))
+                if not whole_hits:
+                    continue
+                if re.search(pattern, opening):
+                    score += 4
+                # Presence anywhere, plus a little for repeated use, so a
+                # summary that keeps returning to the segment outranks one
+                # that mentions it once in passing.
+                score += 2 + min(whole_hits - 1, 2)
+
+            # The mapped industries are themselves exact for semis, unlike
+            # the broad industries mapped to ai/cloud.
+            if segment_key == "semis" and any(
+                industry.startswith("semiconductor")
+                for industry in candidate_industries
+            ):
+                score += 4
+
+            veto_hits = [
+                pattern
+                for pattern in profile["veto"]
+                if re.search(pattern, opening)
+            ]
+            return score, veto_hits
+
+        # Collect the candidate pool first, de-duplicated across industries,
+        # so each company's summary is fetched only once per command.
+        candidates = {}
+        for industry in industries:
+            # Yahoo industry keys use a plain hyphen, e.g.
+            # "software-infrastructure"; the mappings use an em dash.
+            industry_key = (
+                str(industry)
+                .replace("\u2014", "-")
+                .replace("\u2013", "-")
+                .strip()
+                .lower()
+            )
+            logger.debug(
+                f"From {self.current_command} / {segment} (Segment): "
+                f"{industry_key} (Industry)"
+            )
+            sector_companies = None
+            for attempt in range(3):
+                try:
+                    sector_companies = yf.Industry(industry_key).top_companies
+                except Exception as e:
+                    logger.debug(
+                        f"Unable to fetch industry {industry_key} for "
+                        f"{self.current_command}: {e}"
+                    )
+                    sector_companies = None
+                if sector_companies is not None and len(sector_companies) > 0:
+                    break
+                # Yahoo intermittently returns nothing (e.g. rate
+                # limiting); a short pause usually clears it.
+                if attempt < 2:
+                    time.sleep(1 + attempt)
+
+            if sector_companies is None or len(sector_companies) < 1:
+                logger.debug(
+                    f"No companies for industry {industry_key} for "
+                    f"segment {segment}."
+                )
+                continue
+
+            for symbol, row in sector_companies.iterrows():
+                symbol = str(symbol).strip()
+                if not symbol:
+                    continue
+                name = row.get("name") or row.get("shortName") or ""
+                name = " ".join(str(name).split())
+                if name.lower() == "nan":
+                    name = ""
+                candidate = candidates.setdefault(
+                    symbol,
+                    {
+                        "symbol": symbol,
+                        "name": name,
+                        "industries": [],
+                        "order": len(candidates),
+                    },
+                )
+                if not candidate["name"] and name:
+                    candidate["name"] = name
+                if industry_key not in candidate["industries"]:
+                    candidate["industries"].append(industry_key)
+
+        if not candidates:
+            connection.privmsg(
+                channel,
+                f"Yahoo Finance returned no companies for segment {segment}; please try again.",
+            )
+            return
+
+        # Fetch longBusinessSummary values concurrently and cache them on
+        # the bot, as .pureplays would otherwise refetch hundreds of
+        # company profiles on every invocation.
+        summary_cache = getattr(self, "_pure_play_summary_cache", None)
+        if summary_cache is None:
+            summary_cache = {}
+            self._pure_play_summary_cache = summary_cache
+
+        def fetch_summary(symbol):
+            for attempt in range(2):
+                try:
+                    info = yf.Ticker(symbol).info or {}
+                except Exception as e:
+                    logger.debug(
+                        f"Unable to fetch Yahoo Finance info for {symbol} "
+                        f"for {self.current_command}: {e}"
+                    )
+                    info = {}
+                summary = info.get("longBusinessSummary") or ""
+                if summary:
+                    name = info.get("longName") or info.get("shortName") or ""
+                    return symbol, summary, str(name)
+                if attempt < 1:
+                    time.sleep(1)
+            return symbol, "", ""
+
+        uncached = [symbol for symbol in candidates if symbol not in summary_cache]
+        if uncached:
+            with ThreadPoolExecutor(max_workers=4) as executor:
+                futures = [
+                    executor.submit(fetch_summary, symbol)
+                    for symbol in uncached
+                ]
+                for future in as_completed(futures):
+                    symbol, summary, name = future.result()
+                    # Do not cache failures, or a transient Yahoo error
+                    # would filter the company out until the bot restarts.
+                    if summary:
+                        summary_cache[symbol] = (summary, name)
+
+        pure_plays = []
+        for candidate in candidates.values():
+            summary, info_name = summary_cache.get(
+                candidate["symbol"], ("", "")
+            )
+            if not candidate["name"] and info_name:
+                candidate["name"] = " ".join(info_name.split())
+            score, veto_hits = pure_play_score(
+                summary, candidate["industries"]
+            )
+            candidate["score"] = score
+            if score >= profile["min_score"] and not veto_hits:
+                pure_plays.append(candidate)
+            else:
+                logger.debug(
+                    f"Filtered out {candidate['symbol']} from "
+                    f"{segment} pure plays: score={score}, "
+                    f"veto={veto_hits}"
+                )
+
+        if not pure_plays:
+            connection.privmsg(
+                channel,
+                f"No {segment} pure plays found in the mapped industries.",
+            )
+            return
+
+        # Keep Yahoo's top-companies order (largest first) rather than
+        # reordering by score, which would put obscure names first.
+        pure_plays.sort(key=lambda c: c["order"])
+
+        formatted_lines = [
+            f"{candidate['symbol']} ({candidate['name'] or 'N/A'})"
+            for candidate in pure_plays
+        ]
+
+        connection.privmsg(
+            channel,
+            f"Pure plays ({segment}): {len(formatted_lines)} companies",
+        )
+
+        # Pack entries into IRC-safe lines: at most 10 per line, and never
+        # over the bot's byte limit (truncating with ... if one entry
+        # alone would not fit).
+        current_line = []
+        for entry in formatted_lines:
+            if len(entry.encode("utf-8")) > IRC_MAX_LENGTH - 3:
+                entry = entry[: IRC_MAX_LENGTH - 3].rstrip() + "..."
+            trial = " | ".join(current_line + [entry])
+            if current_line and (
+                len(current_line) >= 10
+                or len(trial.encode("utf-8")) > IRC_MAX_LENGTH
+            ):
+                connection.privmsg(channel, " | ".join(current_line))
+                current_line = [entry]
+            else:
+                current_line.append(entry)
+        if current_line:
+            connection.privmsg(channel, " | ".join(current_line))
 
     def handle_sector_company_listings(self, connection, sender, message, channel):
         """Handle .sector command."""
