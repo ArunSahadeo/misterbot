@@ -712,7 +712,7 @@ class IRCBot(irc.client.SimpleIRCClient):
                 queue.put(message)
         except Exception as e:
             logger.error(f"Playwright process failed for {url}: {e}")
-            queue.put(f"Error processing {url}: {str(e)}")
+            queue.put(f"Error processing {url}: Please contact the administrator.")
 
     def output_link(self, url, connection, channel):
         """Handle URL processing in a separate process using Playwright."""
