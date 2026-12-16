@@ -2483,6 +2483,10 @@ class IRCBot(irc.client.SimpleIRCClient):
                 'url': 'https://tradingeconomics.com/united-states/non-manufacturing-pmi'
             },
             {
+                'name': 'Business Inventories',
+                'url': 'https://www.census.gov/mtis/current/index.html'
+            },
+            {
                 'name': 'PCE',
                 'url': 'https://tradingeconomics.com/united-states/pce-price-index-annual-change'
             },
@@ -2638,7 +2642,7 @@ class IRCBot(irc.client.SimpleIRCClient):
                     except Exception as e:
                         message = f"{name}: Unable to extract data. Please try again later."
                         logger.debug(f"The exception from {name}: {str(e)}")
-            elif 'Durable Goods Orders' in name:
+            elif name in ['Durable Goods Orders', 'Business Inventories']:
                 headers = {
                     "User-Agent": f"IRCInvestmentBot/1.0 ({self.owner_email})",
                     "Accept": "application/html, */*"
@@ -2652,10 +2656,29 @@ class IRCBot(irc.client.SimpleIRCClient):
                     try:
                         soup = BeautifulSoup(content, "html.parser")
                         summary = soup.select_one('div[class="richtext"]').text
-                        summary = re.sub("\n", "", summary)
-                        summary = summary.strip()
-                        summary = re.split(r'(?<!U\.S)\.\s+', summary)[0] + "."
-                        message = f"{name}: {summary}"
+
+                        if name in ['Business Inventories']:
+                            summary = re.sub(r"\n{2,}", "\n", summary)
+                            summary = re.sub(r"^\n", "", summary)
+                            summary = summary.split("\n")
+                            iterator = iter(summary)
+
+                            for heading in iterator:
+                                heading = heading.strip()
+
+                                if heading == "###" or len(heading) < 1:
+                                    break
+
+                                description = next(iterator, "").strip()
+                                message = f"{heading}: {description}"
+                                connection.privmsg(channel, message)
+
+                            message = ""
+                        else:
+                            summary = re.sub("\n", "", summary)
+                            summary = summary.strip()
+                            summary = re.split(r'(?<!U\.S)\.\s+', summary)[0] + "."
+                            message = f"{name}: {summary}"
                     except Exception:
                         message = f"{name}: Unable to extract data. Please try again later."
             elif 'GDP' in name:
@@ -2680,7 +2703,8 @@ class IRCBot(irc.client.SimpleIRCClient):
                     except Exception:
                         message = f"{name}: Unable to extract data. Please try again later."
 
-            connection.privmsg(channel, message)
+            if len(message) > 0:
+                connection.privmsg(channel, message)
 
         if output_help_message:
             message_suffix = "You can pass any of the report names to this command in the future to return only those specific reports."
