@@ -3393,6 +3393,9 @@ class IRCBot(irc.client.SimpleIRCClient):
         ebitda = data.get("ebitda", 0)
         trailing_eps = data.get("trailingEps", 0.0)
         forward_eps = data.get("forwardEps", 0.0)
+        hist = stock.history(period="max")
+        ath_high = hist["High"].max()
+        ath_date = hist["High"].idxmax()
 
         message = f"{ticker}: {format(price, '.2f')} {absolute_change_format_start}{absolute_change_symbol}{format(absolute_change, '.2f')}{absolute_change_format_end} {relative_change_format_start}{relative_change_percent_symbol}{relative_change}{relative_change_format_end} AH: {after_hours_change_format_start}{after_hours_change_percent_symbol}{format(after_hours_change_percent, '.2f')}%{after_hours_change_format_end} | {stock_name} (Industry: {industry}) (Sector: {sector}) (Exchange: {exchange}) | Div: {dividend} | P/E: {pe_ratio} | MCap: {self.format_number(market_cap)} | 52WR: {fifty_two_week_range} | V: {volume} | FCF: {self.format_number(fcf)} | Trailing EPS: {trailing_eps} | Forward EPS: {forward_eps} | EBITDA: {self.format_number(ebitda)} | Year Founded: {year_founded}"
 
@@ -3400,6 +3403,7 @@ class IRCBot(irc.client.SimpleIRCClient):
             logger.debug(f"Supposedly unavailable ticker data: {str(data)}")
 
         connection.privmsg(channel, message)
+        connection.privmsg(channel, f"ATH (intraday High): {ath_high:.2f} on {ath_date.strftime('%Y-%m-%d')}")
 
         data = stock.funds_data
 
