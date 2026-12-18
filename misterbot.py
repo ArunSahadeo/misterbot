@@ -135,6 +135,7 @@ class IRCBot(irc.client.SimpleIRCClient):
         self._channel = None
         self._target_user = None
         self.current_command = None
+        self._x_post_cache = {}
         self.nickserv_requests = {}
         self.custom_error_commands = []
         self.command_handlers = {
@@ -714,49 +715,220 @@ class IRCBot(irc.client.SimpleIRCClient):
             logger.error(f"Playwright process failed for {url}: {e}")
             queue.put(f"Error processing {url}: Please contact the administrator.")
 
+    _X_HOSTS = {
+        "x.com",
+        "www.x.com",
+        "mobile.x.com",
+        "twitter.com",
+        "www.twitter.com",
+        "mobile.twitter.com",
+        "fixupx.com",
+        "www.fixupx.com",
+        "fxtwitter.com",
+        "www.fxtwitter.com",
+        "vxtwitter.com",
+        "www.vxtwitter.com",
+        "fixvx.com",
+        "www.fixvx.com",
+        "xcancel.com",
+        "www.xcancel.com",
+    }
+
+    @classmethod
+    def _x_status_id(cls, url):
+        """Return the numeric post ID from an X/Twitter status URL, if any."""
+        try:
+            parsed = urlparse(url)
+        except (TypeError, ValueError):
+            return None
+
+        if parsed.hostname is None or parsed.hostname.lower() not in cls._X_HOSTS:
+            return None
+
+        match = re.match(
+            r"^/(?:[^/]+/status|i/(?:web/)?status)/(\d+)(?:[/?#.,)\]}].*)?$",
+            parsed.path,
+        )
+        return match.group(1) if match else None
+
+    @staticmethod
+    def _clean_x_text(text):
+        return re.sub(r"\s+", " ", str(text or "")).strip()
+
+    @staticmethod
+    def _truncate_irc_message(message, limit=IRC_MAX_LENGTH):
+        """Truncate a bracketed IRC message by bytes, ending it with ... ]."""
+        if len(message.encode("utf-8")) <= limit:
+            return message
+
+        suffix = "... ]"
+        budget = max(0, limit - len(suffix.encode("utf-8")))
+        truncated = message.encode("utf-8")[:budget].decode("utf-8", "ignore")
+        return truncated.rstrip() + suffix
+
+    @classmethod
+    def _format_x_message(cls, author_name, screen_name, text):
+        author_name = cls._clean_x_text(author_name)
+        screen_name = cls._clean_x_text(screen_name).lstrip("@")
+        text = cls._clean_x_text(text)
+
+        if author_name and screen_name and author_name.lower() != screen_name.lower():
+            author = f"{author_name} (@{screen_name})"
+        elif screen_name:
+            author = f"@{screen_name}"
+        else:
+            author = author_name or "X"
+
+        if not text:
+            text = "Check the X post for any attached media."
+
+        return cls._truncate_irc_message(f"[ {author}: {text} ]")
+
+    def _fetch_x_post_message(self, url):
+        """
+        Fetch a public X post without requesting or rendering x.com itself.
+
+        X's documented oEmbed endpoint is tried first. FxEmbed and vxTwitter
+        are read-only fallbacks if oEmbed is unavailable. Results are cached
+        briefly so repeated links in the channel do not cause repeated calls.
+        """
+        status_id = self._x_status_id(url)
+        if status_id is None:
+            return None
+
+        cache = getattr(self, "_x_post_cache", None)
+        if cache is None:
+            cache = self._x_post_cache = {}
+
+        now = time.time()
+        cached = cache.get(status_id)
+        if cached and cached[0] > now:
+            return cached[1]
+
+        headers = {
+            "User-Agent": f"IRCInvestmentBot/1.0 ({self.owner_email})",
+            "Accept": "application/json",
+        }
+        message = None
+
+        # 1. Official X oEmbed: no account or API key is required.
+        try:
+            response = requests.get(
+                "https://publish.x.com/oembed",
+                headers=headers,
+                params={
+                    "url": f"https://x.com/i/status/{status_id}",
+                    "omit_script": "true",
+                    "dnt": "true",
+                },
+                timeout=(3, 10),
+            )
+            if response.status_code == 200:
+                payload = response.json()
+                soup = BeautifulSoup(payload.get("html", ""), "html.parser")
+                for line_break in soup.find_all("br"):
+                    line_break.replace_with("\n")
+                paragraph = soup.find("p")
+                text = paragraph.get_text("", strip=False) if paragraph else ""
+                author_url = payload.get("author_url", "")
+                screen_name = urlparse(author_url).path.strip("/").split("/")[0]
+                message = self._format_x_message(
+                    payload.get("author_name", ""),
+                    screen_name,
+                    text,
+                )
+            else:
+                logger.debug(
+                    "X oEmbed returned HTTP %s for status %s",
+                    response.status_code,
+                    status_id,
+                )
+        except (requests.RequestException, ValueError) as e:
+            logger.debug("X oEmbed failed for status %s: %s", status_id, e)
+
+        # 2. FxEmbed's public JSON API.
+        if message is None:
+            try:
+                response = requests.get(
+                    f"https://api.fxtwitter.com/2/status/{status_id}",
+                    headers=headers,
+                    timeout=(3, 10),
+                )
+                if response.status_code == 200:
+                    payload = response.json()
+                    status = payload.get("status") or {}
+                    if payload.get("code", 200) == 200 and status:
+                        author = status.get("author") or {}
+                        text = status.get("text", "")
+                        quote = status.get("quote") or {}
+                        if quote.get("text"):
+                            quote_author = quote.get("author") or {}
+                            quote_handle = quote_author.get("screen_name", "")
+                            quote_label = f"@{quote_handle}" if quote_handle else "quoted post"
+                            text = f"{text} [Quoting {quote_label}: {quote['text']}]"
+                        message = self._format_x_message(
+                            author.get("name", ""),
+                            author.get("screen_name", ""),
+                            text,
+                        )
+                else:
+                    logger.debug(
+                        "FxEmbed returned HTTP %s for status %s",
+                        response.status_code,
+                        status_id,
+                    )
+            except (requests.RequestException, ValueError) as e:
+                logger.debug("FxEmbed failed for status %s: %s", status_id, e)
+
+        # 3. vxTwitter's public JSON API.
+        if message is None:
+            try:
+                response = requests.get(
+                    f"https://api.vxtwitter.com/i/status/{status_id}",
+                    headers=headers,
+                    timeout=(3, 10),
+                )
+                if response.status_code == 200:
+                    payload = response.json()
+                    if payload.get("tweetID") or payload.get("text") or payload.get("hasMedia"):
+                        message = self._format_x_message(
+                            payload.get("user_name", ""),
+                            payload.get("user_screen_name", ""),
+                            payload.get("text", ""),
+                        )
+                else:
+                    logger.debug(
+                        "vxTwitter returned HTTP %s for status %s",
+                        response.status_code,
+                        status_id,
+                    )
+            except (requests.RequestException, ValueError) as e:
+                logger.debug("vxTwitter failed for status %s: %s", status_id, e)
+
+        # Cache successes for an hour and failures for five minutes. This
+        # keeps repeated pastes of the same link from hammering any endpoint.
+        cache[status_id] = (now + (3600 if message else 300), message)
+        return message
+
     def output_link(self, url, connection, channel):
         """Handle URL processing in a separate process using Playwright."""
-        domain = urlparse(url)
-        domain = domain.netloc.replace('www.', '')
+        domain = (urlparse(url).hostname or "").lower()
+        domain = re.sub(r"^www\.", "", domain)
         logger.debug(f"The domain: {domain}")
 
-        if ("twitter.com" in url or re.search("http(?:[s])?://x.com", url) or re.search("^x.com", url) or "xcancel.com" in url) and ("/status/" in url):
-            url = re.sub(r"(?:x|twitter|xcancel)\.com", "fixupx.com", url)
-            url = re.sub(r"vxfixupx\.com", "fixupx.com", url)
-            url = re.sub("fixup", "", url)
+        # Never send X/Twitter URLs to the direct HTML fetch or Playwright
+        # path below. Status posts are read through oEmbed/API endpoints;
+        # other X pages are left as the link already posted in the channel.
+        if domain in self._X_HOSTS or f"www.{domain}" in self._X_HOSTS:
+            if self._x_status_id(url) is not None:
+                message = self._fetch_x_post_message(url)
+                connection.privmsg(
+                    channel,
+                    message or "[ X post unavailable or private. ]",
+                )
+            return
 
         message = ""
-
-        if domain in ["x.com"]:
-            try:
-                headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'}
-                response = requests.get(url, headers=headers, timeout=10)
-
-                if response.status_code == 200:
-                    soup = BeautifulSoup(response.text, "html.parser")
-                    og_title = soup.find("meta", property="og:title")
-                    og_desc = soup.find("meta", property="og:description")
-                    title = og_title["content"] if og_title else ""
-                    description = og_desc["content"] if og_desc else ""
-
-                    if title:
-                        logger.debug("✅ Found X post author")
-                        title = title.replace("\r", "").replace("\n", "")
-                        if description:
-                            logger.debug("✅ Found X post content")
-                            description = description.replace("\r", "").replace("\n", "")
-                            message = f"[ {title}: {description} ]"
-                            logger.debug(f"The byte count of the string: {len(message.encode('utf-8'))}")
-
-                            if len(message.encode('utf-8')) >= 495:
-                                message = message[:447] + '...'
-                                logger.debug(f"The byte count of the string: {len(message.encode('utf-8'))}")
-                        else:
-                            description = "Check the X post for any attached media."
-                            message = f"[ {title}: {description} ]"
-            except Exception as e:
-                logger.debug(f"Exception fetching X link: {str(e)}")
-                return
 
         if domain in ["sec.gov"]:
             headers = {
