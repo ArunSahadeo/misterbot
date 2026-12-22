@@ -2671,6 +2671,10 @@ class IRCBot(irc.client.SimpleIRCClient):
                 'url': 'https://www.census.gov/construction/nrc/current/index.html'
             },
             {
+                'name': 'University of Michigan Consumer Sentiment Index',
+                'url': 'https://www.sca.isr.umich.edu/'
+            },
+            {
                 'name': 'GDP',
                 'url': 'https://www.bea.gov/data/gdp/gross-domestic-product'
             },
@@ -2787,6 +2791,35 @@ class IRCBot(irc.client.SimpleIRCClient):
                         message = f"{name}: {summary}"
                     except Exception:
                         message = f"{name}: Unable to extract data. Please try again later."
+            elif name in ['University of Michigan Consumer Sentiment Index']:
+                headers = {
+                    "User-Agent": f"IRCInvestmentBot/1.0 ({self.owner_email})",
+                    "Accept": "application/html, */*"
+                }
+
+                response = requests.get(url, headers=headers, timeout=10)
+
+                if response.status_code == 200:
+                    content = response.text
+
+                    try:
+                        soup = BeautifulSoup(content, "html.parser")
+                        title = soup.select_one("h1").text
+                        month_current = soup.select_one("table#front_table tr:nth-child(1) > td.em").text.strip()
+                        month_prev = soup.select_one("table#front_table tr:nth-child(1) > td.em + td").text.strip()
+
+                        for elem in soup.select("table#front_table tr:nth-child(n+3) > td.em"):
+                            previous_sibling = elem.find_previous_sibling()
+                            category_title = previous_sibling.text.strip()
+                            value = elem.text.strip()
+                            next_sibling = elem.find_next_sibling()
+                            prev_value = next_sibling.text.strip()
+                            summary = f"{category_title}: {value} in {month_current} (from {prev_value} in {month_prev})"
+                            connection.privmsg(channel, f"{name} ({title}): {summary}")
+
+                        return
+                    except Exception:
+                        message = f"{name} ({title}): Unable to extract data. Please try again later."
             elif name in ['Housing']:
                 headers = {
                     "User-Agent": f"IRCInvestmentBot/1.0 ({self.owner_email})",
