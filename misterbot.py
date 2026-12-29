@@ -692,6 +692,54 @@ class IRCBot(irc.client.SimpleIRCClient):
                         logger.debug("Timeout waiting for ADP report.")
                         message = "Unable to fetch ADP report due to error."
 
+                if "https://fred.stlouisfed.org/release/tables?rid=199" in url and self.current_command == ".reports":
+                    try:
+                        page.wait_for_selector('tr[data-tt-id="243577"]', timeout=15000)
+                        logger.debug("✅ Found S&P Cotality Case-Shiller US National index")
+                        target_row = page.query_selector('tr[data-tt-id="243577"]')
+                        result = target_row.evaluate(
+                        """
+                        (row) => {
+                            const indexName =
+                                row.querySelector("th a")
+                                    ?.textContent
+                                    ?.trim() ?? null;
+
+                            const valueCells = Array.from(
+                                row.querySelectorAll(":scope > td")
+                            ).slice(1);  // Skip the checkbox cell.
+
+                            const values = valueCells.map(
+                                (cell) => cell.textContent.trim()
+                            );
+
+                            return {
+                                index_name: indexName,
+                                period: values[0] ?? null,
+                                value: values[1] ?? null,
+                                preceding_period: values[2] ?? null,
+                                year_ago_from_period: values[3] ?? null
+                            };
+                        }
+                        """
+                        )
+
+                        for key in (
+                            "value",
+                            "preceding_period",
+                            "year_ago_from_period"
+                        ):
+                            if result[key] is not None:
+                                result[key] = float(result[key].replace(",", ""))
+
+                        if result is not None:
+                            message = f"{result['index_name']}: {result['period']}: {result['value']}"
+                        else:
+                            message = "Unable to find data for S&P Home Price Index report."
+                    except TimeoutError:
+                        logger.debug("Timeout waiting for S&P Home Price Index report.")
+                        message = "Unable to fetch S&P Home Price Index report due to error."
+
                 if len(message) < 1:
                     message = f"[ {page_title} ]"
 
@@ -2671,6 +2719,10 @@ class IRCBot(irc.client.SimpleIRCClient):
                 'url': 'https://www.census.gov/construction/nrc/current/index.html'
             },
             {
+                'name': 'S&P Case-Shiller Home Price Index',
+                'url': 'https://fred.stlouisfed.org/release/tables?rid=199&eid=243576#snid=243577'
+            },
+            {
                 'name': 'University of Michigan Consumer Sentiment Index',
                 'url': 'https://www.sca.isr.umich.edu/'
             },
@@ -2719,7 +2771,7 @@ class IRCBot(irc.client.SimpleIRCClient):
                         message = f"{name}: {title.text}"
                     except Exception:
                         message = f"{name}: Unable to extract data. Please try again later."
-            elif name in ['ADP National Employment Report']:
+            elif name in ['ADP National Employment Report', 'Unemployment Claims', 'S&P Case-Shiller Home Price Index']:
                 queue = Queue()
                 process = Process(target=self.run_playwright, args=(url, queue))
                 process.start()
@@ -2754,20 +2806,6 @@ class IRCBot(irc.client.SimpleIRCClient):
                         message = f"{name}: {extracted_text}"
                     except Exception:
                         message = f"{name}: Unable to extract data. Please try again later."
-            elif name in ['Unemployment Claims']:
-                queue = Queue()
-                process = Process(target=self.run_playwright, args=(url, queue))
-                process.start()
-                process.join(60)  # Wait up to 60 seconds for the process to complete
-
-                if process.is_alive():
-                    process.terminate()
-                    logger.debug(f"Timeout processing URL {url} from command {self.current_command}")
-                    message = f"{name}: Timeout processing {url}"
-                else:
-                    message = queue.get()
-                    message = message.replace("\n", "")
-                    message = f"{name}: {message}"
             elif 'PMI' in name or name in ['PCE']:
                 headers = {
                     "User-Agent": f"IRCInvestmentBot/1.0 ({self.owner_email})",
