@@ -1039,18 +1039,18 @@ class IRCBot(irc.client.SimpleIRCClient):
                         soup = BeautifulSoup(rss_feed, features="xml")
                         item = soup.find("item")
 
-                        if item is None:
+                        if item is not None:
+                            title = item.find("title")
+
+                            if title is not None:
+                                title = title.contents[0]
+
+                                if title != "Google News":
+                                    message = f"[ {title} ]"
+                            else:
+                                logger.debug(f"Title does not exist in Google News RSS feed for {domain}.")
+                        else:
                             logger.debug(f"Item does not exist in Google News RSS feed for {domain}.")
-
-                        title = item.find("title")
-
-                        if title is None:
-                            logger.debug(f"Title does not exist in Google News RSS feed for {domain}.")
-
-                        title = title.contents[0]
-
-                        if title != "Google News":
-                            message = f"[ {title} ]"
                     except Exception as e:
                         logger.debug(f"Exception parsing RSS feed from Google News for {domain}: {str(e)})")
             except Exception as e:
