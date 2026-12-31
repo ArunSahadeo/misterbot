@@ -2967,6 +2967,9 @@ class IRCBot(irc.client.SimpleIRCClient):
             if "Unemployment Claims" in name:
                 message_2 = f"Refer to {url} for more information."
 
+            if len(message.encode('utf-8')) > 451:
+                message = message[:448]
+
             if len(message) > 0:
                 connection.privmsg(channel, message)
 
