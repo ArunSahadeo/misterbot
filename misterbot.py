@@ -641,46 +641,6 @@ class IRCBot(irc.client.SimpleIRCClient):
                         if len(message.encode('utf-8')) >= 495:
                             message = message[:447] + '...'
 
-                if "https://oui.doleta.gov/unemploy/claims.asp" in url and self.current_command == ".reports":
-                    try:
-                        page.wait_for_selector('select[name="strtdate"]', timeout=15000)
-                        logger.debug("✅ Found start date dropdown")
-                        start_date = page.query_selector('select[name="strtdate"]')
-                        end_date = page.query_selector('select[name="enddate"]')
-                        current_year = datetime.now().strftime("%Y")
-                        logger.debug(f"✅ The current year: {current_year}")
-                        start_date.select_option(current_year)
-                        end_date.select_option(current_year)
-
-                        with page.expect_navigation():
-                            logger.debug("✅ Preparing to submit form to fetch results")
-                            page.click('input[type="submit"][value="Submit"]')
-
-                        logger.debug(f"✅ Successfully navigated to {page.url}")
-                        page.wait_for_selector('table[summary*="Report Table"]', timeout=15000)
-                        logger.debug("✅ Found report table.")
-                        report_table = page.query_selector('table[summary*="Report Table"]')
-                        latest_claims_record = report_table.query_selector_all('tr:has(> td[headers*="nsa_initial_claims"]:not([headers*="noinfo"]))')[-1]
-                        logger.debug("✅ Found latest UI claims record.")
-                        latest_claims_record_date = latest_claims_record.query_selector('th').inner_text()
-                        logger.debug(f"✅ The latest UI claims record date: {latest_claims_record_date}")
-                        initial_nsa_claims = latest_claims_record.query_selector('td[headers*="nsa_initial_claims"]').inner_text()
-                        initial_sa_claims = latest_claims_record.query_selector('td[headers*=" sa_initial_claims"]').inner_text()
-                        continued_nsa_claims = latest_claims_record.query_selector('td[headers*="nsa_continued_claims"]').inner_text()
-                        continued_sa_claims = latest_claims_record.query_selector('td[headers*=" sa_continued_claims"]').inner_text()
-
-                        claims = {
-                            'Initial Claims (NSA)': initial_nsa_claims,
-                            'Initial Claims (SA)': initial_sa_claims,
-                            'Continued Claims (NSA)': continued_nsa_claims,
-                            'Continued Claims (SA)': continued_sa_claims
-                        }
-
-                        message = "; ".join(f"{k}: {v}" for k, v in claims.items())
-                    except TimeoutError:
-                        logger.debug("Timeout waiting for UI report.")
-                        message = "Unable to fetch data due to error."
-
                 if "https://adpemploymentreport.com" in url and self.current_command == ".reports":
                     try:
                         page.wait_for_selector('h2.title', timeout=15000)
@@ -741,6 +701,55 @@ class IRCBot(irc.client.SimpleIRCClient):
                     except TimeoutError:
                         logger.debug("Timeout waiting for S&P Home Price Index report.")
                         message = "Unable to fetch S&P Home Price Index report due to error."
+
+                if "https://fred.stlouisfed.org/release/tables?rid=180&eid=258888" in url and self.current_command == ".reports":
+                    try:
+                        page.wait_for_selector('tr[data-tt-parent-id="258888"]:first-child', timeout=15000)
+                        logger.debug("✅ Found Unemployment Claims table")
+                        target_row = page.query_selector('tr[data-tt-parent-id="258888"]:first-child')
+                        result = target_row.evaluate(
+                        r"""
+                        (row) => {
+                            const indexName =
+                                row.querySelector("th a")
+                                    ?.textContent
+                                    ?.trim() ?? null;
+
+                            const valueCells = Array.from(
+                                row.querySelectorAll(":scope > td")
+                            ).slice(1);  // Skip the checkbox cell.
+
+                            const values = valueCells.map(
+                                (cell) => cell.textContent.replace(/\s+/g, "")
+                            );
+
+                            return {
+                                index_name: indexName,
+                                period: values[0] ?? null,
+                                value: values[1] ?? null,
+                                preceding_period: values[2] ?? null,
+                                year_ago_from_period: values[3] ?? null
+                            };
+                        }
+                        """
+                        )
+
+                        for key in (
+                            "value",
+                            "preceding_period",
+                            "year_ago_from_period"
+                        ):
+                            if result[key] is not None:
+                                result[key] = re.sub(r"Number$", "", result[key])
+                                result[key] = int(result[key].replace(",", ""))
+
+                        if result is not None:
+                            message = f"{result['index_name']}: {result['period']}: {result['value']}"
+                        else:
+                            message = "Unable to find latest weekly initial jobless claims."
+                    except TimeoutError:
+                        logger.debug("Timeout waiting for Unemployment Claims report.")
+                        message = "Unable to fetch Unemployment Claims report due to error."
 
                 if len(message) < 1:
                     message = f"[ {page_title} ]"
@@ -2720,7 +2729,7 @@ class IRCBot(irc.client.SimpleIRCClient):
             },
             {
                 'name': 'Unemployment Claims',
-                'url': 'https://oui.doleta.gov/unemploy/claims.asp'
+                'url': 'https://fred.stlouisfed.org/release/tables?rid=180&eid=258888'
             },
             {
                 'name': 'Housing',
