@@ -2772,7 +2772,9 @@ class IRCBot(irc.client.SimpleIRCClient):
         ]
 
         report_aliases = {
-            "Jobless Claims": "Unemployment Claims"
+            "Jobless Claims": "Unemployment Claims",
+            "Case-Shiller Index": "S&P Case-Shiller Home Price Index",
+            "Case-Shiller": "S&P Case-Shiller Home Price Index"
         }
 
         if report_name != "":
