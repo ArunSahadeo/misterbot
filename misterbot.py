@@ -1458,6 +1458,7 @@ class IRCBot(irc.client.SimpleIRCClient):
                                     domains = [urlparse(url).hostname for url in urls]
                                     message = "Available reports: " + ", ".join(names) + "."
                                     message_2 = "Report URLs: " + ", ".join(domains) + "."
+                                    message_3 = "You can pass a single report name to .reports, like .reports Jobs Report, to retrieve the data from that report only, or pass .reports to return data from all listed reports."
                                 except ValueError:
                                     continue
             else:
@@ -1472,6 +1473,9 @@ class IRCBot(irc.client.SimpleIRCClient):
 
         if 'message_2' in locals():
             connection.privmsg(channel, message_2)
+
+        if 'message_3' in locals():
+            connection.privmsg(channel, message_3)
 
     def handle_futures_prices(self, connection, sender, message, channel):
         """Handle .futures command."""
