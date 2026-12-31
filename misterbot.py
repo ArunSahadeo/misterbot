@@ -1454,8 +1454,10 @@ class IRCBot(irc.client.SimpleIRCClient):
                                     if len(names) < 1:
                                         continue
 
+                                    urls = [d["url"] for d in reports if isinstance(d, dict) and d.get("url")]
+                                    domains = [urlparse(url).hostname for url in urls]
                                     message = "Available reports: " + ", ".join(names) + "."
-
+                                    message_2 = "Report URLs: " + ", ".join(domains) + "."
                                 except ValueError:
                                     continue
             else:
