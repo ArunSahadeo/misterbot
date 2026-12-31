@@ -662,6 +662,8 @@ class IRCBot(irc.client.SimpleIRCClient):
                         report_table = page.query_selector('table[summary*="Report Table"]')
                         latest_claims_record = report_table.query_selector_all('tr:has(> td[headers*="nsa_initial_claims"]:not([headers*="noinfo"]))')[-1]
                         logger.debug("✅ Found latest UI claims record.")
+                        latest_claims_record_date = latest_claims_record.query_selector('th').inner_text()
+                        logger.debug(f"✅ The latest UI claims record date: {latest_claims_record_date}")
                         initial_nsa_claims = latest_claims_record.query_selector('td[headers*="nsa_initial_claims"]').inner_text()
                         initial_sa_claims = latest_claims_record.query_selector('td[headers*=" sa_initial_claims"]').inner_text()
                         continued_nsa_claims = latest_claims_record.query_selector('td[headers*="nsa_continued_claims"]').inner_text()
