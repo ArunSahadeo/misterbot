@@ -1453,7 +1453,7 @@ class IRCBot(irc.client.SimpleIRCClient):
                         tree = ast.parse(source_code)
 
                         for node in ast.walk(tree):
-                            if isinstance(node, ast.Assign) and isinstance(node.value, (ast.Dict, ast.List)):
+                            if isinstance(node, ast.Assign) and isinstance(node.value, (ast.List)):
                                 try:
                                     reports = ast.literal_eval(node.value)
 
@@ -1470,6 +1470,24 @@ class IRCBot(irc.client.SimpleIRCClient):
                                     message = "Available reports: " + ", ".join(names) + "."
                                     message_2 = "Report URLs: " + ", ".join(domains) + "."
                                     message_3 = "You can pass a single report name to .reports, like .reports Jobs Report, to retrieve the data from that report only, or pass .reports to return data from all listed reports."
+                                except ValueError:
+                                    continue
+
+                            if isinstance(node, ast.Assign) and isinstance(node.value, (ast.Dict)):
+                                try:
+                                    aliases = ast.literal_eval(node.value)
+
+                                    if len(aliases) < 1:
+                                        continue
+
+                                    alias_names = ( [ f"{key} => {value}" for key, value in aliases.items() if key and value ] if isinstance(aliases, dict) else [] )
+
+                                    if len(alias_names) < 1:
+                                        continue
+
+                                    message_4 = message_3
+                                    message_3 = message_2
+                                    message_2 = "Report aliases: " + ", ".join(alias_names) + "."
                                 except ValueError:
                                     continue
             else:
@@ -2753,7 +2771,16 @@ class IRCBot(irc.client.SimpleIRCClient):
             }
         ]
 
+        report_aliases = {
+            "Jobless Claims": "Unemployment Claims"
+        }
+
         if report_name != "":
+            try:
+                report_name = report_aliases[report_name]
+            except KeyError:
+                pass
+
             filtered_reports = [report for report in reports if report['name'] == report_name]
             report_names = [report['name'] for report in reports]
 
