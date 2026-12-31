@@ -2752,6 +2752,7 @@ class IRCBot(irc.client.SimpleIRCClient):
             name = report['name']
             url = report['url']
             message = f"{name}: Unable to find the latest data. Please try again later."
+            message_2 = ""
 
             if name in ['Jobs Report', 'PPI']:
                 headers = {
@@ -2946,8 +2947,14 @@ class IRCBot(irc.client.SimpleIRCClient):
                     except Exception:
                         message = f"{name}: Unable to extract data. Please try again later."
 
+            if "Unemployment Claims" in name:
+                message_2 = f"Refer to {url} for more information."
+
             if len(message) > 0:
                 connection.privmsg(channel, message)
+
+            if len(message_2) > 0:
+                connection.privmsg(channel, message_2)
 
         if output_help_message:
             message_suffix = "You can pass any of the report names to this command in the future to return only those specific reports."
