@@ -546,18 +546,6 @@ class IRCBot(irc.client.SimpleIRCClient):
                     except TimeoutError:
                         logger.debug("Timeout waiting for Bluesky post content.")
 
-                if re.match(r'^(?:https:\/\/)?archive\.', url):
-                    default_title = re.sub(r'^https:\/\/', '', url)
-                    default_title = re.sub(r'\/$', '', default_title)
-                    try:
-                        page.wait_for_function(
-                            f"document.title !== '{default_title}'",
-                            timeout=15000
-                        )
-                        page_title = page.title()
-                    except TimeoutError:
-                        logger.debug("Timeout waiting for archive.* title to change.")
-
                 if "ft.com" in url and "Subscribe to read" in page_title:
                     try:
                         page.wait_for_selector("blockquote", timeout=15000)
@@ -1027,7 +1015,10 @@ class IRCBot(irc.client.SimpleIRCClient):
                 logger.debug(f"Exception fetching LinkedIn post: {str(e)}")
                 return
 
-        if len(message) < 1:
+        if domain in ["archive.is", "archive.ph", "archive.today", "archive.li", "archive.fo", "archive.md", "archive.vn"]:
+            message = "Unable to fetch titles for archive.* links. Please provide the original URL."
+
+        if len(message) < 1 and domain not in ["archive.is", "archive.ph", "archive.today", "archive.li", "archive.fo", "archive.md", "archive.vn"]:
             actual_url = f"https://news.google.com/rss/search?q={url}"
             headers = {
                 "User-Agent": f"IRCInvestmentBot/1.0 ({self.owner_email})",
