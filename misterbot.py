@@ -1018,7 +1018,7 @@ class IRCBot(irc.client.SimpleIRCClient):
         if domain in ["archive.is", "archive.ph", "archive.today", "archive.li", "archive.fo", "archive.md", "archive.vn"]:
             message = "Unable to fetch titles for archive.* links. Please provide the original URL."
 
-        if len(message) < 1 and domain not in ["archive.is", "archive.ph", "archive.today", "archive.li", "archive.fo", "archive.md", "archive.vn"]:
+        if len(message) < 1:
             actual_url = f"https://news.google.com/rss/search?q={url}"
             headers = {
                 "User-Agent": f"IRCInvestmentBot/1.0 ({self.owner_email})",
