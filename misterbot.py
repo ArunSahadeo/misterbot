@@ -2311,6 +2311,115 @@ class IRCBot(irc.client.SimpleIRCClient):
         message = "Top holdings: " + ", ".join(holdings.reset_index().apply(lambda r: f"{r['Symbol']} ({r['Name']}) {r['Holding Percent']*100:.1f}%", axis=1))
         connection.privmsg(channel, message)
 
+    def fetch_ticker_news(self, ticker, source):
+        headers = {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/117.0.0.0 Safari/537.36'
+        }
+        news_items = []
+
+        if source == "Finviz":
+            if ticker == ".news":
+                try:
+                    tickers = []
+                    url = "https://finviz.com/news?v=3"
+                    response = requests.get(url, headers=headers)
+
+                    if response.status_code == 200:
+                        logger.debug("Fetching all news items...")
+                        content = response.text
+
+                        soup = BeautifulSoup(content, "html.parser")
+
+                        for index, news_item in zip(range(10), soup.select('#news table > tr')):
+                            if len(news_items) == 5:
+                                break
+
+                            news_item_ticker = news_item.select_one('a[data-boxover-ticker]').get('data-boxover-ticker')
+
+                            if news_item_ticker in tickers:
+                                continue
+
+                            tickers.append(news_item_ticker)
+
+                            news_item_dict = {
+                                'link': news_item.select_one('a.nn-tab-link').get('href'),
+                                'title': news_item.select_one('a.nn-tab-link').text
+                            }
+
+                            if news_item_dict['link'].startswith('/'):
+                                news_item_dict['link'] = 'https://finviz.com' + news_item_dict['link']
+
+                            news_items.append(news_item_dict)
+                    else:
+                        logger.debug(f"The status code for all news: {response.status_code}")
+                except Exception as e:
+                    logger.debug(f"The error handling all news fetch: {str(e)}")
+            else:
+                try:
+                    url = f"https://finviz.com/quote.ashx?t={ticker}"
+                    response = requests.get(url, headers=headers)
+                    logger.debug(f"The status code from {url}: {response.status_code}")
+
+                    if response.status_code == 200:
+                        logger.debug(f"Checking for {ticker} news on Finviz, which returned 200.")
+                        content = response.text
+                        soup = BeautifulSoup(content, "html.parser")
+                        for index, news_item in zip(range(5), soup.select('#news-table > tr')):
+                            news_item_dict = {
+                                'link': news_item.find('a').get('href'),
+                                'title': news_item.find('a').text
+                            }
+
+                            if news_item_dict['link'].startswith('/'):
+                                news_item_dict['link'] = 'https://finviz.com' + news_item_dict['link']
+
+                            news_items.append(news_item_dict)
+                    elif response.status_code != 200 and len(news_items) < 1:
+                        logger.debug(f"Finviz returned {response.status_code} for {ticker}.")
+                        return []
+                except Exception as e:
+                    logger.debug(f"Finviz news request for {ticker} returned: {str(e)}.")
+                    return []
+        elif source == "Yahoo Finance":
+            logger.debug(f"Checking for {ticker} news on Yahoo Finance...")
+
+            try:
+                stock = yf.Ticker(ticker)
+                data = stock.info
+                logger.debug(f"The YF data for news ticker {ticker}: {str(data)}")
+
+                if len(data) < 2:
+                    connection.privmsg(channel, f"Securities / commodities ticker does not exist on Finviz, Seeking Alpha or Yahoo Finance.")
+                    return []
+
+                logger.debug(f"Preparing to lookup news on YF for {ticker}")
+                news = stock.get_news(count=10, tab="all")
+                logger.debug(f"The length of news items from YF: {len(news)}")
+
+                if len(news) < 1:
+                    connection.privmsg(channel, f"We could not find any news items for symbol {ticker} on Yahoo Finance. Both Finviz and Seeking Alpha didn't return any news items either.")
+                    return []
+
+                for index, news_item in enumerate(news):
+                    if len(news_items) == 5:
+                        break
+
+                    news_url = news_item['content']['canonicalUrl']['url']
+                    news_title = news_item['content']['title']
+
+                    news_item_dict = {
+                        'link': news_url,
+                        'title': news_title
+                    }
+
+                    news_items.append(news_item_dict)
+            except Exception as e:
+                if "YAHOO! FINANCE IS CURRENTLY DOWN" in str(e):
+                    logger.debug(f"Unable to return news from Yahoo Finance as currently down, and cannot find news for {ticker} on Finviz either.")
+                    connection.privmsg(channel, f"Unable to return news from Yahoo Finance as currently down, and cannot find news for {ticker} on Finviz either.")
+
+        return news_items
+
     def handle_stock_news(self, connection, sender, message, channel):
         """Handle .news command."""
 
@@ -2320,130 +2429,23 @@ class IRCBot(irc.client.SimpleIRCClient):
         if re.match("^\$", ticker):
             ticker = re.sub(r"^\$", "", ticker)
 
-        news_items = []
-
-        if ticker == '.news':
-            try:
-                tickers = []
-                url = "https://finviz.com/news?v=3"
-                headers = {
-                        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/117.0.0.0 Safari/537.36'
-                }
-
-                response = requests.get(url, headers=headers)
-
-                if response.status_code == 200:
-                    logger.debug("Fetching all news items...")
-                    content = response.text
-
-                    soup = BeautifulSoup(content, "html.parser")
-
-                    for index, news_item in zip(range(10), soup.select('#news table > tr')):
-                        if len(news_items) == 5:
-                            break
-
-                        news_item_ticker = news_item.select_one('a[data-boxover-ticker]').get('data-boxover-ticker')
-
-                        if news_item_ticker in tickers:
-                            continue
-
-                        tickers.append(news_item_ticker)
-
-                        news_item_dict = {
-                            'link': news_item.select_one('a.nn-tab-link').get('href'),
-                            'title': news_item.select_one('a.nn-tab-link').text
-                        }
-
-                        if news_item_dict['link'].startswith('/'):
-                            news_item_dict['link'] = 'https://finviz.com' + news_item_dict['link']
-
-                        news_items.append(news_item_dict)
-                else:
-                    logger.debug(f"The status code for all news: {response.status_code}")
-            except Exception as e:
-                logger.debug(f"The error handling all news fetch: {str(e)}")
-
+        news_items = self.fetch_ticker_news(ticker, "Finviz")
         logger.debug(f"The news item count: {len(news_items)}")
         logger.debug(f"The news ticker: {ticker}")
 
-        if len(news_items) == 0 and ticker != '.news':
-            try:
-                headers = {
-                        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/117.0.0.0 Safari/537.36'
-                }
+        if len(news_items) == 0 and ticker != ".news":
+            news_items = self.fetch_ticker_news(ticker, "Finviz")
 
-                url = f"https://finviz.com/quote.ashx?t={ticker}"
-                response = requests.get(url, headers=headers)
-                logger.debug(f"The status code from {url}: {response.status_code}")
-
-                if response.status_code == 404:
-                    logger.debug(f"Checking for {ticker} news on YF...")
-                    url = ""
-                    stock = yf.Ticker(ticker)
-                    data = stock.info
-                    logger.debug(f"The YF data for news ticker {ticker}: {str(data)}")
-
-                    if len(data) < 2:
-                        connection.privmsg(channel, f"Securities / commodities ticker does not exist on either Finviz or Yahoo Finance.")
-                        return
-
-                    logger.debug(f"Preparing to lookup news on YF for {ticker}")
-                    news = stock.get_news(count=10, tab="all")
-                    logger.debug(f"The length of news items from YF: {len(news)}")
-
-                    if len(news) < 1:
-                        connection.privmsg(channel, f"We could not find any news items for symbol {ticker} on Yahoo Finance.")
-                        return
-
-                    for index, news_item in enumerate(news):
-                        if len(news_items) == 5:
-                            break
-
-                        news_url = news_item['content']['canonicalUrl']['url']
-                        news_title = news_item['content']['title']
-
-                        news_item_dict = {
-                            'link': news_url,
-                            'title': news_title
-                        }
-
-                        news_items.append(news_item_dict)
-
-                if response.status_code == 200:
-                    logger.debug(f"Checking for {ticker} news on Finviz, which returned 200.")
-                    content = response.text
-                    soup = BeautifulSoup(content, "html.parser")
-                    for index, news_item in zip(range(5), soup.select('#news-table > tr')):
-                        news_item_dict = {
-                            'link': news_item.find('a').get('href'),
-                            'title': news_item.find('a').text
-                        }
-
-                        if news_item_dict['link'].startswith('/'):
-                            news_item_dict['link'] = 'https://finviz.com' + news_item_dict['link']
-
-                        news_items.append(news_item_dict)
-                elif response.status_code != 200 and len(news_items) < 1:
-                    logger.debug(f"Finviz returned {response.status_code} for {ticker}.")
-                    connection.privmsg(channel, f"We could not find any news items for symbol {ticker} on Yahoo Finance.")
-                    return [f"Error: {response.status_code} from Finviz"]
-            except Exception as e:
-                if "YAHOO! FINANCE IS CURRENTLY DOWN" in str(e):
-                    logger.debug(f"Unable to return news from Yahoo Finance as currently down, and cannot find news for {ticker} on Finviz either.")
-                    connection.privmsg(channel, f"Unable to return news from Yahoo Finance as currently down, and cannot find news for {ticker} on Finviz either.")
-                else:
-                    logger.debug(f"Finviz news request for {ticker} returned: {str(e)}.")
-                    connection.privmsg(channel, f"Unable to find news for {ticker} due to critical error.")
-
-                return [f"Exception fetching news: {str(e)}"]
+            if len(news_items) < 1:
+                news_items = self.fetch_ticker_news(ticker, "Yahoo Finance")
 
         if len(news_items) < 1:
-            if ticker == '.news':
+            if ticker == ".news":
                 connection.privmsg(channel, f"No news items found.")
             else:
-                connection.privmsg(channel, f"No news items found for {ticker}.")
+                connection.privmsg(channel, f"No news items found for {ticker} on either Finviz or Yahoo Finance.")
 
-            return [f"No news items for {ticker}."]
+            return
 
         for news_item in news_items:
             connection.privmsg(channel, f"{news_item['link'].strip()} ({news_item['title'].strip()})")
